@@ -1,0 +1,43 @@
+{
+  "name": "model-intelligence-mcp",
+  "version": "1.0.0",
+  "description": "MCP server providing AI model capabilities, pricing, and benchmarks from Artificial Analysis and OpenRouter",
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "model-intelligence-mcp": "dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "dev": "tsx watch src/index.ts",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "lint": "eslint src/",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@typescript-eslint/eslint-plugin": "^6.0.0",
+    "@typescript-eslint/parser": "^6.0.0",
+    "eslint": "^8.0.0",
+    "tsx": "^4.0.0",
+    "typescript": "^5.3.0",
+    "vitest": "^1.0.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "ai-models",
+    "llm",
+    "artificial-analysis",
+    "openrouter"
+  ],
+  "license": "MIT"
+}

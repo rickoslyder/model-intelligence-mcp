@@ -1,0 +1,108 @@
+[
+  {
+    "id": "gpt-4o",
+    "name": "GPT-4o",
+    "provider": { "id": "openai", "name": "OpenAI" },
+    "pricing": { "input_tokens": 2.5, "output_tokens": 10 },
+    "context_length": 128000,
+    "capabilities": ["vision", "function_calling", "json_mode"],
+    "benchmarks": {
+      "intelligence_index": 87,
+      "coding_index": 85,
+      "math_index": 82
+    },
+    "performance": {
+      "throughput": 150,
+      "latency_p50": 200,
+      "latency_p95": 450,
+      "ttft": 180
+    },
+    "arena_ratings": {
+      "overall_elo": 1280,
+      "coding_elo": 1290
+    },
+    "release_date": "2024-05-13",
+    "training_cutoff": "2023-12",
+    "updated_at": "2024-12-01T00:00:00Z"
+  },
+  {
+    "id": "gpt-4o-mini",
+    "name": "GPT-4o Mini",
+    "provider": { "id": "openai", "name": "OpenAI" },
+    "pricing": { "input_tokens": 0.15, "output_tokens": 0.6 },
+    "context_length": 128000,
+    "capabilities": ["vision", "function_calling", "json_mode"],
+    "benchmarks": {
+      "intelligence_index": 75,
+      "coding_index": 72,
+      "math_index": 70
+    },
+    "performance": {
+      "throughput": 250,
+      "latency_p50": 100,
+      "latency_p95": 200,
+      "ttft": 80
+    },
+    "updated_at": "2024-12-01T00:00:00Z"
+  },
+  {
+    "id": "claude-3-5-sonnet",
+    "name": "Claude 3.5 Sonnet",
+    "provider": { "id": "anthropic", "name": "Anthropic" },
+    "pricing": { "input_tokens": 3, "output_tokens": 15 },
+    "context_length": 200000,
+    "capabilities": ["vision", "function_calling", "json_mode"],
+    "benchmarks": {
+      "intelligence_index": 90,
+      "coding_index": 92,
+      "math_index": 85
+    },
+    "performance": {
+      "throughput": 120,
+      "latency_p50": 250,
+      "latency_p95": 500,
+      "ttft": 200
+    },
+    "arena_ratings": {
+      "overall_elo": 1300,
+      "coding_elo": 1320
+    },
+    "release_date": "2024-06-20",
+    "training_cutoff": "2024-04",
+    "updated_at": "2024-12-01T00:00:00Z"
+  },
+  {
+    "id": "gemini-1-5-pro",
+    "name": "Gemini 1.5 Pro",
+    "provider": { "id": "google", "name": "Google" },
+    "pricing": { "input_tokens": 1.25, "output_tokens": 5 },
+    "context_length": 2000000,
+    "capabilities": ["vision", "function_calling", "json_mode", "audio_input"],
+    "benchmarks": {
+      "intelligence_index": 85,
+      "coding_index": 80,
+      "math_index": 78
+    },
+    "performance": {
+      "throughput": 100,
+      "latency_p50": 300,
+      "latency_p95": 600,
+      "ttft": 250
+    },
+    "updated_at": "2024-12-01T00:00:00Z"
+  },
+  {
+    "id": "llama-3-1-405b",
+    "name": "Llama 3.1 405B",
+    "provider": { "id": "meta", "name": "Meta" },
+    "pricing": { "input_tokens": 3, "output_tokens": 3 },
+    "context_length": 128000,
+    "capabilities": ["function_calling"],
+    "benchmarks": {
+      "intelligence_index": 82,
+      "coding_index": 78,
+      "math_index": 75
+    },
+    "updated_at": "2024-12-01T00:00:00Z"
+  }
+]

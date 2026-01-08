@@ -1,0 +1,130 @@
+[
+  {
+    "id": "openai/gpt-4o",
+    "name": "GPT-4o",
+    "description": "OpenAI's most advanced multimodal model",
+    "context_length": 128000,
+    "pricing": {
+      "prompt": "0.0000025",
+      "completion": "0.00001",
+      "image": "0.001",
+      "request": "0"
+    },
+    "top_provider": {
+      "context_length": 128000,
+      "max_completion_tokens": 16384,
+      "is_moderated": true
+    },
+    "architecture": {
+      "modality": "text+image->text",
+      "tokenizer": "cl100k_base",
+      "instruct_type": "chat"
+    }
+  },
+  {
+    "id": "openai/gpt-4o-mini",
+    "name": "GPT-4o Mini",
+    "description": "Smaller, faster GPT-4o variant",
+    "context_length": 128000,
+    "pricing": {
+      "prompt": "0.00000015",
+      "completion": "0.0000006",
+      "image": "0.0001",
+      "request": "0"
+    },
+    "top_provider": {
+      "context_length": 128000,
+      "max_completion_tokens": 16384,
+      "is_moderated": true
+    },
+    "architecture": {
+      "modality": "text+image->text",
+      "tokenizer": "cl100k_base",
+      "instruct_type": "chat"
+    }
+  },
+  {
+    "id": "anthropic/claude-3.5-sonnet",
+    "name": "Claude 3.5 Sonnet",
+    "description": "Anthropic's most intelligent model",
+    "context_length": 200000,
+    "pricing": {
+      "prompt": "0.000003",
+      "completion": "0.000015",
+      "request": "0"
+    },
+    "top_provider": {
+      "context_length": 200000,
+      "max_completion_tokens": 8192,
+      "is_moderated": false
+    },
+    "architecture": {
+      "modality": "text+image->text",
+      "tokenizer": "claude",
+      "instruct_type": "chat"
+    }
+  },
+  {
+    "id": "google/gemini-pro-1.5",
+    "name": "Gemini 1.5 Pro",
+    "description": "Google's multimodal model with 2M context",
+    "context_length": 2000000,
+    "pricing": {
+      "prompt": "0.00000125",
+      "completion": "0.000005",
+      "request": "0"
+    },
+    "top_provider": {
+      "context_length": 2000000,
+      "max_completion_tokens": 8192,
+      "is_moderated": false
+    },
+    "architecture": {
+      "modality": "text+image+audio->text",
+      "tokenizer": "gemini",
+      "instruct_type": "chat"
+    }
+  },
+  {
+    "id": "meta-llama/llama-3.1-405b-instruct",
+    "name": "Llama 3.1 405B Instruct",
+    "description": "Meta's largest open-weight model",
+    "context_length": 128000,
+    "pricing": {
+      "prompt": "0.000003",
+      "completion": "0.000003",
+      "request": "0"
+    },
+    "top_provider": {
+      "context_length": 128000,
+      "max_completion_tokens": 4096,
+      "is_moderated": false
+    },
+    "architecture": {
+      "modality": "text->text",
+      "tokenizer": "llama",
+      "instruct_type": "chat"
+    }
+  },
+  {
+    "id": "deepseek/deepseek-chat",
+    "name": "DeepSeek V3",
+    "description": "DeepSeek's latest chat model",
+    "context_length": 64000,
+    "pricing": {
+      "prompt": "0.00000014",
+      "completion": "0.00000028",
+      "request": "0"
+    },
+    "top_provider": {
+      "context_length": 64000,
+      "max_completion_tokens": 8192,
+      "is_moderated": false
+    },
+    "architecture": {
+      "modality": "text->text",
+      "tokenizer": "deepseek",
+      "instruct_type": "chat"
+    }
+  }
+]
