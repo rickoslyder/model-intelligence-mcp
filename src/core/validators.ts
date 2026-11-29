@@ -17,6 +17,7 @@ import type {
 } from '../types/tool-schemas.js';
 import type { AAModelResponse, ORModelResponse } from '../types/api-responses.js';
 import type { CacheEntry, CacheMetadata } from '../types/cache.js';
+import type { UnifiedModel } from '../types/unified-model.js';
 import {
   BENCHMARK_CATEGORIES,
   COMPARE_ASPECTS,
@@ -89,6 +90,14 @@ function validateNonEmptyString(
 ): ValidationResult<string> {
   if (typeof raw !== 'string') {
     return { ok: false, field, message: emptyMessage };
+  }
+  const rawLengthCap = maxLength + 64;
+  if (raw.length > rawLengthCap) {
+    return {
+      ok: false,
+      field,
+      message: `${field} must be at most ${maxLength} characters`,
+    };
   }
   if (hasControlChars(raw)) {
     return { ok: false, field, message: `${field} contains disallowed control characters` };
@@ -663,6 +672,10 @@ export function validateORModelsPayload(raw: unknown): ValidationResult<ORModelR
  * 3. Persisted Cache File Validator
  * ========================================================================== */
 
+const MAX_PERSISTED_DATA_DEPTH = 16;
+const MAX_PERSISTED_MODELS = 100_000;
+const MODEL_LIST_CACHE_KEYS = new Set<string>(['all_models', 'aa_models', 'or_models']);
+
 export interface ValidatedPersistedCache {
   readonly store: Record<string, CacheEntry<unknown>>;
   readonly metadata: CacheMetadata;
@@ -672,6 +685,297 @@ export interface ValidatedPersistedCache {
 function getDefaultMidnightUtc(nowMs: number): number {
   const now = new Date(nowMs);
   return Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
+}
+
+/**
+ * Recursively strip forbidden prototype keys (`__proto__`, `constructor`, `prototype`)
+ * from persisted JSON payloads with a strict nesting-depth bound.
+ */
+export function sanitizePersistedData(
+  value: unknown,
+  path: string,
+  depth = 0
+): ValidationResult<unknown> {
+  if (depth > MAX_PERSISTED_DATA_DEPTH) {
+    return {
+      ok: false,
+      field: path,
+      message: `Persisted cache payload exceeds max nesting depth (${MAX_PERSISTED_DATA_DEPTH})`,
+    };
+  }
+
+  if (value === null || typeof value === 'boolean' || typeof value === 'string') {
+    return { ok: true, value };
+  }
+
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      return { ok: false, field: path, message: 'Persisted numeric value must be finite' };
+    }
+    return { ok: true, value };
+  }
+
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    for (let i = 0; i < value.length; i++) {
+      const itemRes = sanitizePersistedData(value[i], `${path}[${i}]`, depth + 1);
+      if (!itemRes.ok) {
+        return itemRes;
+      }
+      out.push(itemRes.value);
+    }
+    return { ok: true, value: out };
+  }
+
+  if (isPlainObject(value)) {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value)) {
+      if (isForbiddenKey(key)) {
+        continue;
+      }
+      const propRes = sanitizePersistedData(value[key], `${path}.${key}`, depth + 1);
+      if (!propRes.ok) {
+        return propRes;
+      }
+      out[key] = propRes.value;
+    }
+    return { ok: true, value: out };
+  }
+
+  return { ok: false, field: path, message: 'Unsupported value type in persisted cache data' };
+}
+
+function readRequiredCleanString(value: unknown, maxLen: number): string | null {
+  if (typeof value !== 'string' || value.length === 0 || value.length > maxLen) {
+    return null;
+  }
+  if (hasControlChars(value)) {
+    return null;
+  }
+  return value;
+}
+
+function readCleanStringAllowEmpty(value: unknown, maxLen: number): string | null {
+  if (typeof value !== 'string' || value.length > maxLen) {
+    return null;
+  }
+  if (hasControlChars(value)) {
+    return null;
+  }
+  return value;
+}
+
+/**
+ * Strictly validate a persisted UnifiedModel object before trusting disk cache data.
+ */
+export function validateUnifiedModel(
+  raw: unknown,
+  path: string
+): ValidationResult<UnifiedModel> {
+  if (!isPlainObject(raw)) {
+    return { ok: false, field: path, message: 'Persisted model must be a plain object' };
+  }
+
+  const id = readRequiredCleanString(raw.id, 256);
+  const slug = readCleanStringAllowEmpty(raw.slug, 256);
+  const displayName = readRequiredCleanString(raw.display_name, 512);
+  const provider = readRequiredCleanString(raw.provider, 256);
+  const providerDisplayName = readRequiredCleanString(raw.provider_display_name, 256);
+  const lastUpdated = readRequiredCleanString(raw.last_updated, 128);
+
+  if (
+    id === null ||
+    slug === null ||
+    displayName === null ||
+    provider === null ||
+    providerDisplayName === null ||
+    lastUpdated === null
+  ) {
+    return { ok: false, field: path, message: 'Persisted model is missing required string fields' };
+  }
+
+  if (typeof raw.is_deprecated !== 'boolean') {
+    return { ok: false, field: `${path}.is_deprecated`, message: 'is_deprecated must be a boolean' };
+  }
+
+  const contextWindow = readOptionalNonNegNumber(raw.context_window);
+  const maxOutputTokens = readOptionalNonNegNumber(raw.max_output_tokens);
+  if (contextWindow === undefined || maxOutputTokens === undefined) {
+    return {
+      ok: false,
+      field: path,
+      message: 'context_window and max_output_tokens must be non-negative finite numbers',
+    };
+  }
+
+  if (!isPlainObject(raw.pricing)) {
+    return { ok: false, field: `${path}.pricing`, message: 'pricing must be an object' };
+  }
+  const priceInput = readOptionalNonNegNumber(raw.pricing.input);
+  const priceOutput = readOptionalNonNegNumber(raw.pricing.output);
+  if (priceInput === undefined || priceOutput === undefined || raw.pricing.currency !== 'USD') {
+    return {
+      ok: false,
+      field: `${path}.pricing`,
+      message: 'pricing must contain valid USD non-negative input and output rates',
+    };
+  }
+
+  if (!isPlainObject(raw.capabilities)) {
+    return { ok: false, field: `${path}.capabilities`, message: 'capabilities must be an object' };
+  }
+  const caps = raw.capabilities;
+  if (
+    typeof caps.vision !== 'boolean' ||
+    typeof caps.function_calling !== 'boolean' ||
+    typeof caps.json_mode !== 'boolean' ||
+    typeof caps.streaming !== 'boolean' ||
+    typeof caps.system_prompts !== 'boolean' ||
+    typeof caps.logprobs !== 'boolean' ||
+    typeof caps.audio_input !== 'boolean' ||
+    typeof caps.audio_output !== 'boolean' ||
+    typeof caps.image_output !== 'boolean'
+  ) {
+    return {
+      ok: false,
+      field: `${path}.capabilities`,
+      message: 'capabilities fields must all be booleans',
+    };
+  }
+
+  if (!isPlainObject(raw.sources)) {
+    return { ok: false, field: `${path}.sources`, message: 'sources must be an object' };
+  }
+  if (
+    typeof raw.sources.artificial_analysis !== 'boolean' ||
+    typeof raw.sources.openrouter !== 'boolean'
+  ) {
+    return {
+      ok: false,
+      field: `${path}.sources`,
+      message: 'sources flags must be booleans',
+    };
+  }
+
+  let benchmarks: UnifiedModel['benchmarks'];
+  if (raw.benchmarks !== undefined) {
+    if (!isPlainObject(raw.benchmarks)) {
+      return { ok: false, field: `${path}.benchmarks`, message: 'benchmarks must be an object' };
+    }
+    benchmarks = {
+      intelligence_index: readOptionalFiniteNumber(raw.benchmarks.intelligence_index),
+      coding_index: readOptionalFiniteNumber(raw.benchmarks.coding_index),
+      math_index: readOptionalFiniteNumber(raw.benchmarks.math_index),
+      arena_elo: readOptionalFiniteNumber(raw.benchmarks.arena_elo),
+      coding_elo: readOptionalFiniteNumber(raw.benchmarks.coding_elo),
+    };
+  }
+
+  let speed: UnifiedModel['speed'];
+  if (raw.speed !== undefined) {
+    if (!isPlainObject(raw.speed)) {
+      return { ok: false, field: `${path}.speed`, message: 'speed must be an object' };
+    }
+    speed = {
+      tokens_per_second: readOptionalNonNegNumber(raw.speed.tokens_per_second),
+      ttft_ms: readOptionalNonNegNumber(raw.speed.ttft_ms),
+      latency_p50_ms: readOptionalNonNegNumber(raw.speed.latency_p50_ms),
+      latency_p95_ms: readOptionalNonNegNumber(raw.speed.latency_p95_ms),
+    };
+  }
+
+  const model: UnifiedModel = {
+    id,
+    slug,
+    display_name: displayName,
+    provider,
+    provider_display_name: providerDisplayName,
+    pricing: {
+      input: priceInput,
+      output: priceOutput,
+      currency: 'USD',
+      ...(readOptionalNonNegNumber(raw.pricing.image) !== undefined
+        ? { image: readOptionalNonNegNumber(raw.pricing.image) }
+        : {}),
+      ...(readOptionalNonNegNumber(raw.pricing.request) !== undefined
+        ? { request: readOptionalNonNegNumber(raw.pricing.request) }
+        : {}),
+    },
+    context_window: contextWindow,
+    max_output_tokens: maxOutputTokens,
+    capabilities: {
+      vision: caps.vision,
+      function_calling: caps.function_calling,
+      json_mode: caps.json_mode,
+      streaming: caps.streaming,
+      system_prompts: caps.system_prompts,
+      logprobs: caps.logprobs,
+      audio_input: caps.audio_input,
+      audio_output: caps.audio_output,
+      image_output: caps.image_output,
+    },
+    is_deprecated: raw.is_deprecated,
+    sources: {
+      artificial_analysis: raw.sources.artificial_analysis,
+      openrouter: raw.sources.openrouter,
+    },
+    last_updated: lastUpdated,
+  };
+
+  const aaId = readOptionalString(raw.aa_id);
+  if (aaId !== undefined) model.aa_id = aaId;
+  const description = readOptionalString(raw.description);
+  if (description !== undefined) model.description = description;
+  if (benchmarks !== undefined) model.benchmarks = benchmarks;
+  if (speed !== undefined) model.speed = speed;
+  const releaseDate = readOptionalString(raw.release_date);
+  if (releaseDate !== undefined) model.release_date = releaseDate;
+  const trainingCutoff = readOptionalString(raw.training_cutoff);
+  if (trainingCutoff !== undefined) model.training_cutoff = trainingCutoff;
+
+  return { ok: true, value: model };
+}
+
+function validatePersistedEntryData(
+  key: string,
+  rawData: unknown
+): ValidationResult<unknown> {
+  const sanitized = sanitizePersistedData(rawData, `store.${key}.data`);
+  if (!sanitized.ok) {
+    return sanitized;
+  }
+
+  if (MODEL_LIST_CACHE_KEYS.has(key)) {
+    if (!Array.isArray(sanitized.value)) {
+      return {
+        ok: false,
+        field: `store.${key}.data`,
+        message: `Persisted cache key '${key}' must contain an array of models`,
+      };
+    }
+    if (sanitized.value.length > MAX_PERSISTED_MODELS) {
+      return {
+        ok: false,
+        field: `store.${key}.data`,
+        message: `Persisted cache key '${key}' exceeds maximum model count`,
+      };
+    }
+    const validatedModels: UnifiedModel[] = [];
+    for (let i = 0; i < sanitized.value.length; i++) {
+      const mRes = validateUnifiedModel(sanitized.value[i], `store.${key}.data[${i}]`);
+      if (!mRes.ok) {
+        return mRes;
+      }
+      validatedModels.push(mRes.value);
+    }
+    return { ok: true, value: validatedModels };
+  }
+
+  if (key.startsWith('model:')) {
+    return validateUnifiedModel(sanitized.value, `store.${key}.data`);
+  }
+
+  return sanitized;
 }
 
 export function validatePersistedCachePayload(
@@ -691,11 +995,22 @@ export function validatePersistedCachePayload(
   let expiredCount = 0;
 
   for (const [key, entryRaw] of Object.entries(raw.store)) {
-    if (isForbiddenKey(key) || key.length === 0 || key.length > 512) {
+    if (isForbiddenKey(key)) {
       continue;
     }
+    if (key.length === 0 || key.length > 512) {
+      return {
+        ok: false,
+        field: 'store',
+        message: 'Persisted cache key length out of bounds',
+      };
+    }
     if (!isPlainObject(entryRaw)) {
-      continue;
+      return {
+        ok: false,
+        field: `store.${key}`,
+        message: 'Persisted cache entry must be an object',
+      };
     }
     const createdAt = readOptionalNonNegNumber(entryRaw.created_at);
     const expiresAt = readOptionalNonNegNumber(entryRaw.expires_at);
@@ -705,7 +1020,11 @@ export function validatePersistedCachePayload(
       expiresAt === undefined ||
       !isValidCacheSource(sourceRaw)
     ) {
-      continue;
+      return {
+        ok: false,
+        field: `store.${key}`,
+        message: 'Persisted cache entry has invalid timestamps or source',
+      };
     }
 
     if (expiresAt <= nowMs) {
@@ -717,8 +1036,13 @@ export function validatePersistedCachePayload(
       continue;
     }
 
+    const validatedData = validatePersistedEntryData(key, entryRaw.data);
+    if (!validatedData.ok) {
+      return validatedData;
+    }
+
     validStore[key] = {
-      data: entryRaw.data,
+      data: validatedData.value,
       created_at: createdAt,
       expires_at: expiresAt,
       source: sourceRaw,

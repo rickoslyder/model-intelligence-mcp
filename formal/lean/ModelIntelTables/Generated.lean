@@ -24,10 +24,9 @@ inductive CacheReadAction where
   | serve_fresh
   | start_refresh
   | join_inflight
-  | serve_stale_on_error
   deriving DecidableEq, Repr
 
-def allCacheReadActions : List CacheReadAction := [.serve_fresh, .start_refresh, .join_inflight, .serve_stale_on_error]
+def allCacheReadActions : List CacheReadAction := [.serve_fresh, .start_refresh, .join_inflight]
 
 inductive CacheEvent where
   | refresh_start
@@ -84,39 +83,41 @@ def cacheTransition (fromState : CacheState) (event : CacheEvent) : CacheTransit
   | .empty, .refresh_succeed_stale_epoch => { nextState := .empty, writeCache := false, serveStale := false, clearInFlight := true, bumpEpoch := false }
   | .empty, .refresh_fail_with_stale => { nextState := .stale, writeCache := false, serveStale := true, clearInFlight := true, bumpEpoch := false }
   | .empty, .refresh_fail_no_stale => { nextState := .failed, writeCache := false, serveStale := false, clearInFlight := true, bumpEpoch := false }
-  | .empty, .invalidate => { nextState := .empty, writeCache := false, serveStale := false, clearInFlight := false, bumpEpoch := true }
+  | .empty, .invalidate => { nextState := .empty, writeCache := false, serveStale := false, clearInFlight := true, bumpEpoch := true }
   | .empty, .evict => { nextState := .empty, writeCache := false, serveStale := false, clearInFlight := false, bumpEpoch := false }
   | .fresh, .refresh_start => { nextState := .refreshing, writeCache := false, serveStale := false, clearInFlight := false, bumpEpoch := false }
   | .fresh, .refresh_succeed_same_epoch => { nextState := .fresh, writeCache := true, serveStale := false, clearInFlight := true, bumpEpoch := false }
   | .fresh, .refresh_succeed_stale_epoch => { nextState := .fresh, writeCache := false, serveStale := false, clearInFlight := true, bumpEpoch := false }
   | .fresh, .refresh_fail_with_stale => { nextState := .stale, writeCache := false, serveStale := true, clearInFlight := true, bumpEpoch := false }
   | .fresh, .refresh_fail_no_stale => { nextState := .failed, writeCache := false, serveStale := false, clearInFlight := true, bumpEpoch := false }
-  | .fresh, .invalidate => { nextState := .empty, writeCache := false, serveStale := false, clearInFlight := false, bumpEpoch := true }
+  | .fresh, .invalidate => { nextState := .empty, writeCache := false, serveStale := false, clearInFlight := true, bumpEpoch := true }
   | .fresh, .evict => { nextState := .empty, writeCache := false, serveStale := false, clearInFlight := false, bumpEpoch := false }
   | .stale, .refresh_start => { nextState := .refreshing, writeCache := false, serveStale := false, clearInFlight := false, bumpEpoch := false }
   | .stale, .refresh_succeed_same_epoch => { nextState := .fresh, writeCache := true, serveStale := false, clearInFlight := true, bumpEpoch := false }
   | .stale, .refresh_succeed_stale_epoch => { nextState := .stale, writeCache := false, serveStale := false, clearInFlight := true, bumpEpoch := false }
   | .stale, .refresh_fail_with_stale => { nextState := .stale, writeCache := false, serveStale := true, clearInFlight := true, bumpEpoch := false }
   | .stale, .refresh_fail_no_stale => { nextState := .failed, writeCache := false, serveStale := false, clearInFlight := true, bumpEpoch := false }
-  | .stale, .invalidate => { nextState := .empty, writeCache := false, serveStale := false, clearInFlight := false, bumpEpoch := true }
+  | .stale, .invalidate => { nextState := .empty, writeCache := false, serveStale := false, clearInFlight := true, bumpEpoch := true }
   | .stale, .evict => { nextState := .empty, writeCache := false, serveStale := false, clearInFlight := false, bumpEpoch := false }
   | .refreshing, .refresh_start => { nextState := .refreshing, writeCache := false, serveStale := false, clearInFlight := false, bumpEpoch := false }
   | .refreshing, .refresh_succeed_same_epoch => { nextState := .fresh, writeCache := true, serveStale := false, clearInFlight := true, bumpEpoch := false }
   | .refreshing, .refresh_succeed_stale_epoch => { nextState := .empty, writeCache := false, serveStale := false, clearInFlight := true, bumpEpoch := false }
   | .refreshing, .refresh_fail_with_stale => { nextState := .stale, writeCache := false, serveStale := true, clearInFlight := true, bumpEpoch := false }
   | .refreshing, .refresh_fail_no_stale => { nextState := .failed, writeCache := false, serveStale := false, clearInFlight := true, bumpEpoch := false }
-  | .refreshing, .invalidate => { nextState := .empty, writeCache := false, serveStale := false, clearInFlight := false, bumpEpoch := true }
+  | .refreshing, .invalidate => { nextState := .empty, writeCache := false, serveStale := false, clearInFlight := true, bumpEpoch := true }
   | .refreshing, .evict => { nextState := .empty, writeCache := false, serveStale := false, clearInFlight := false, bumpEpoch := false }
   | .failed, .refresh_start => { nextState := .refreshing, writeCache := false, serveStale := false, clearInFlight := false, bumpEpoch := false }
   | .failed, .refresh_succeed_same_epoch => { nextState := .fresh, writeCache := true, serveStale := false, clearInFlight := true, bumpEpoch := false }
   | .failed, .refresh_succeed_stale_epoch => { nextState := .failed, writeCache := false, serveStale := false, clearInFlight := true, bumpEpoch := false }
   | .failed, .refresh_fail_with_stale => { nextState := .stale, writeCache := false, serveStale := true, clearInFlight := true, bumpEpoch := false }
   | .failed, .refresh_fail_no_stale => { nextState := .failed, writeCache := false, serveStale := false, clearInFlight := true, bumpEpoch := false }
-  | .failed, .invalidate => { nextState := .empty, writeCache := false, serveStale := false, clearInFlight := false, bumpEpoch := true }
+  | .failed, .invalidate => { nextState := .empty, writeCache := false, serveStale := false, clearInFlight := true, bumpEpoch := true }
   | .failed, .evict => { nextState := .empty, writeCache := false, serveStale := false, clearInFlight := false, bumpEpoch := false }
 
 def cacheMaxEntries : Nat := 500
 def cacheMaxFileSizeBytes : Nat := 16777216
+def cacheMaxQuarantineFiles : Nat := 5
+def cacheMaxKeyEpochs : Nat := 1000
 
 -- ============================================================================
 -- 2. Canonical HTTP Classification & Retry Policy (src/core/http-policy.ts)
@@ -249,17 +250,16 @@ structure ToolPolicy where
   defaultLimit : Nat
   maxLimit : Nat
   maxInputLength : Nat
-  requiresModelLookup : Bool
   readOnly : Bool
   deriving DecidableEq, Repr
 
 def toolPolicy (tool : ToolName) : ToolPolicy :=
   match tool with
-  | .consult_model_database => { minItems := 0, maxItems := 0, defaultLimit := 5, maxLimit := 20, maxInputLength := 1000, requiresModelLookup := false, readOnly := true }
-  | .get_model_pricing => { minItems := 1, maxItems := 50, defaultLimit := 0, maxLimit := 0, maxInputLength := 200, requiresModelLookup := true, readOnly := true }
-  | .get_model_capabilities => { minItems := 0, maxItems := 0, defaultLimit := 0, maxLimit := 0, maxInputLength := 200, requiresModelLookup := true, readOnly := true }
-  | .get_model_benchmarks => { minItems := 0, maxItems := 6, defaultLimit := 0, maxLimit := 0, maxInputLength := 200, requiresModelLookup := true, readOnly := true }
-  | .list_models => { minItems := 0, maxItems := 0, defaultLimit := 50, maxLimit := 200, maxInputLength := 100, requiresModelLookup := false, readOnly := true }
-  | .compare_models => { minItems := 2, maxItems := 5, defaultLimit := 0, maxLimit := 0, maxInputLength := 200, requiresModelLookup := true, readOnly := true }
+  | .consult_model_database => { minItems := 0, maxItems := 0, defaultLimit := 5, maxLimit := 20, maxInputLength := 1000, readOnly := true }
+  | .get_model_pricing => { minItems := 1, maxItems := 50, defaultLimit := 0, maxLimit := 0, maxInputLength := 200, readOnly := true }
+  | .get_model_capabilities => { minItems := 0, maxItems := 0, defaultLimit := 0, maxLimit := 0, maxInputLength := 200, readOnly := true }
+  | .get_model_benchmarks => { minItems := 0, maxItems := 6, defaultLimit := 0, maxLimit := 0, maxInputLength := 200, readOnly := true }
+  | .list_models => { minItems := 0, maxItems := 0, defaultLimit := 50, maxLimit := 200, maxInputLength := 100, readOnly := true }
+  | .compare_models => { minItems := 2, maxItems := 5, defaultLimit := 0, maxLimit := 0, maxInputLength := 200, readOnly := true }
 
 end ModelIntelTables

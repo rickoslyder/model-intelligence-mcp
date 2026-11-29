@@ -6,6 +6,8 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
+  readlinkSync,
   readSync,
   realpathSync,
   renameSync,
@@ -13,10 +15,10 @@ import {
   writeSync,
 } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
-import { basename, dirname, join, resolve, sep } from 'node:path';
+import { basename, dirname, join, parse, resolve, sep } from 'node:path';
 import type { CacheEntry, CacheMetadata } from '../types/cache.js';
 import { CACHE_DEFAULTS } from '../core/cache-state.js';
-import { validatePersistedCachePayload } from '../core/validators.js';
+import { isForbiddenKey, validatePersistedCachePayload } from '../core/validators.js';
 import { getErrorMessage } from '../utils/errors.js';
 import { logger } from '../utils/logger.js';
 
@@ -29,6 +31,7 @@ interface PersistedCache {
 export interface FileStoreOptions {
   maxFileSizeBytes?: number;
   maxEntries?: number;
+  maxQuarantineFiles?: number;
   now?: () => number;
 }
 
@@ -61,6 +64,7 @@ export class FileStore {
   private readonly confinedDir: string;
   private readonly maxFileSizeBytes: number;
   private readonly maxEntries: number;
+  private readonly maxQuarantineFiles: number;
   private readonly now: () => number;
 
   constructor(path: string, options: FileStoreOptions = {}) {
@@ -80,6 +84,10 @@ export class FileStore {
     this.maxEntries = Math.max(
       1,
       Math.floor(options.maxEntries ?? CACHE_DEFAULTS.maxEntries)
+    );
+    this.maxQuarantineFiles = Math.max(
+      1,
+      Math.floor(options.maxQuarantineFiles ?? CACHE_DEFAULTS.maxQuarantineFiles)
     );
     this.now = options.now ?? (() => Date.now());
   }
@@ -178,33 +186,66 @@ export class FileStore {
 
   /**
    * Load a single confined cache key entry safely.
+   * Quarantines genuinely corrupt/schema-invalid files, while treating valid expired
+   * entries as clean expirations without quarantine.
    */
   loadKey(key: string): CacheEntry<unknown> | null {
-    try {
-      const target = this.resolveKeyPath(key);
-      const rawText = this.readFileBounded(target);
-      if (rawText === null) {
-        return null;
-      }
-      const parsed: unknown = JSON.parse(rawText);
-      const validated = validatePersistedCachePayload(
-        { store: { item: parsed }, metadata: {} },
-        this.now(),
-        1
-      );
-      if (!validated.ok || !validated.value.store.item) {
-        this.quarantineCorruptFile(target);
-        return null;
-      }
-      return validated.value.store.item;
-    } catch (error) {
-      logger.warn('Failed to load cache key', { error: getErrorMessage(error) });
+    if (typeof key !== 'string' || key.length === 0 || isForbiddenKey(key)) {
       return null;
     }
+
+    let target: string;
+    try {
+      target = this.resolveKeyPath(key);
+    } catch (error) {
+      logger.warn('Failed to resolve cache key path', { error: getErrorMessage(error) });
+      return null;
+    }
+
+    const rawText = this.readFileBounded(target);
+    if (rawText === null) {
+      return null;
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch (error) {
+      logger.warn('Corrupt cache key JSON on disk, quarantining file', {
+        error: getErrorMessage(error),
+      });
+      this.quarantineCorruptFile(target);
+      return null;
+    }
+
+    const storeEnvelope: Record<string, unknown> = {};
+    storeEnvelope[key] = parsed;
+    const validated = validatePersistedCachePayload(
+      { store: storeEnvelope, metadata: {} },
+      this.now(),
+      1
+    );
+
+    if (!validated.ok) {
+      logger.warn('Invalid cache key schema on disk, quarantining file', {
+        field: validated.field,
+        reason: validated.message,
+      });
+      this.quarantineCorruptFile(target);
+      return null;
+    }
+
+    if (validated.value.expiredCount > 0) {
+      // Valid expired entry: unlink cleanly without creating .corrupt-* quarantine files
+      this.safeUnlink(target);
+      return null;
+    }
+
+    return validated.value.store[key] ?? null;
   }
 
   /**
-   * Delete the snapshot cache file safely (refusing to unlink symlinks).
+   * Delete the snapshot cache file safely (refusing to unlink symlinks or traverse symlink dirs).
    */
   delete(): boolean {
     return this.safeUnlink(this.filePath);
@@ -222,13 +263,76 @@ export class FileStore {
     }
   }
 
-  private ensureConfinedDir(): string {
-    mkdirSync(this.confinedDir, { recursive: true, mode: 0o700 });
-    const dirStat = lstatSync(this.confinedDir);
-    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+  /**
+   * Walk every ancestor component of `this.confinedDir` from filesystem root downward,
+   * rejecting any symbolic link or non-directory component BEFORE creating subdirectories
+   * or performing any file I/O.
+   */
+  private assertConfinedDirNoSymlinks(createIfMissing: boolean): string | null {
+    const parsedPath = parse(this.confinedDir);
+    const root = parsedPath.root;
+    const rel = this.confinedDir.slice(root.length);
+    const segments = rel.split(sep).filter((s) => s.length > 0);
+
+    let current = root;
+    for (const segment of segments) {
+      current = join(current, segment);
+      let stat: ReturnType<typeof lstatSync> | null = null;
+      try {
+        stat = lstatSync(current);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          if (!createIfMissing) {
+            return null;
+          }
+          try {
+            mkdirSync(current, { mode: 0o700 });
+          } catch (mkErr) {
+            if ((mkErr as NodeJS.ErrnoException).code !== 'EEXIST') {
+              throw mkErr;
+            }
+          }
+          stat = lstatSync(current);
+        } else {
+          throw error;
+        }
+      }
+
+      if (stat.isSymbolicLink()) {
+        // On macOS, /tmp -> private/tmp and /var -> private/var are OS-level canonical root links
+        const isDarwinRootLink =
+          process.platform === 'darwin' &&
+          (current === '/tmp' || current === '/var') &&
+          readlinkSync(current) === `private${current}`;
+        if (!isDarwinRootLink) {
+          throw new Error('Cache directory path must not traverse symbolic links');
+        }
+      } else if (!stat.isDirectory()) {
+        throw new Error('Cache directory path component is not a directory');
+      }
+    }
+
+    const leafStat = lstatSync(this.confinedDir);
+    if (leafStat.isSymbolicLink() || !leafStat.isDirectory()) {
       throw new Error('Cache directory must be a real directory, not a symlink');
     }
+
     return realpathSync(this.confinedDir);
+  }
+
+  private ensureConfinedDir(): string {
+    const realDir = this.assertConfinedDirNoSymlinks(true);
+    if (!realDir) {
+      throw new Error('Failed to create confined cache directory');
+    }
+    return realDir;
+  }
+
+  private resolveValidatedTargetInDir(targetPath: string, realDir: string): string {
+    if (dirname(targetPath) !== this.confinedDir) {
+      throw new Error('Target cache path escaped confined cache directory');
+    }
+    return join(realDir, basename(targetPath));
   }
 
   private assertTargetNotSymlink(targetPath: string): void {
@@ -251,7 +355,13 @@ export class FileStore {
   private readFileBounded(targetPath: string): string | null {
     let fd: number | null = null;
     try {
-      const preStat = lstatSync(targetPath);
+      const realDir = this.assertConfinedDirNoSymlinks(false);
+      if (realDir === null) {
+        return null;
+      }
+      const safeTarget = this.resolveValidatedTargetInDir(targetPath, realDir);
+
+      const preStat = lstatSync(safeTarget);
       if (preStat.isSymbolicLink()) {
         logger.warn('Refusing to read symbolic link cache file');
         return null;
@@ -268,7 +378,7 @@ export class FileStore {
         return null;
       }
 
-      fd = openSync(targetPath, fsConstants.O_RDONLY | O_NOFOLLOW_FLAG);
+      fd = openSync(safeTarget, fsConstants.O_RDONLY | O_NOFOLLOW_FLAG);
       const fdStat = fstatSync(fd);
       if (!fdStat.isFile() || fdStat.size > this.maxFileSizeBytes) {
         logger.warn('Cache file failed post-open safety check');
@@ -318,7 +428,8 @@ export class FileStore {
 
     try {
       const realDir = this.ensureConfinedDir();
-      this.assertTargetNotSymlink(targetPath);
+      const safeTarget = this.resolveValidatedTargetInDir(targetPath, realDir);
+      this.assertTargetNotSymlink(safeTarget);
 
       const serialized = JSON.stringify(payload, null, 2);
       const buffer = Buffer.from(serialized, 'utf-8');
@@ -349,10 +460,13 @@ export class FileStore {
       closeSync(fd);
       fd = null;
 
-      // Re-verify target is not a symlink right before atomic rename
-      this.assertTargetNotSymlink(targetPath);
-      const finalPath = join(realDir, basename(targetPath));
-      renameSync(tempPath, finalPath);
+      // Re-verify ancestor dirs and target are not symlinks right before atomic rename
+      const verifiedDir = this.assertConfinedDirNoSymlinks(false);
+      if (!verifiedDir || verifiedDir !== realDir) {
+        throw new Error('Cache directory changed or became invalid before commit');
+      }
+      this.assertTargetNotSymlink(safeTarget);
+      renameSync(tempPath, safeTarget);
       tempPath = null;
 
       // Best-effort parent directory fsync for crash durability
@@ -399,25 +513,71 @@ export class FileStore {
 
   private quarantineCorruptFile(targetPath: string): void {
     try {
-      const stat = lstatSync(targetPath);
+      const realDir = this.assertConfinedDirNoSymlinks(false);
+      if (realDir === null) {
+        return;
+      }
+      const safeTarget = this.resolveValidatedTargetInDir(targetPath, realDir);
+      const stat = lstatSync(safeTarget);
       if (stat.isSymbolicLink() || !stat.isFile()) {
         return;
       }
-      const quarantinePath = `${targetPath}.corrupt-${this.now()}-${randomBytes(4).toString('hex')}`;
-      renameSync(targetPath, quarantinePath);
+      const quarantineName = `${basename(safeTarget)}.corrupt-${this.now()}-${randomBytes(4).toString('hex')}`;
+      const quarantinePath = join(realDir, quarantineName);
+      renameSync(safeTarget, quarantinePath);
+      this.pruneQuarantineFiles(realDir);
     } catch {
       // Best-effort quarantine
     }
   }
 
+  private pruneQuarantineFiles(realDir: string): void {
+    try {
+      const entries = readdirSync(realDir)
+        .filter((name) => name.includes('.corrupt-'))
+        .map((name) => {
+          const full = join(realDir, name);
+          try {
+            const st = lstatSync(full);
+            if (st.isSymbolicLink() || !st.isFile()) {
+              return null;
+            }
+            const match = /\.corrupt-(\d+)-/.exec(name);
+            const stamp = match ? Number.parseInt(match[1], 10) : st.mtimeMs;
+            return { full, name, stamp, mtimeMs: st.mtimeMs };
+          } catch {
+            return null;
+          }
+        })
+        .filter((item): item is NonNullable<typeof item> => item !== null)
+        .sort((a, b) => a.stamp - b.stamp || a.mtimeMs - b.mtimeMs || (a.name < b.name ? -1 : 1));
+
+      const excess = entries.length - this.maxQuarantineFiles;
+      for (let i = 0; i < excess; i++) {
+        try {
+          unlinkSync(entries[i].full);
+        } catch {
+          // Best-effort prune
+        }
+      }
+    } catch {
+      // Best-effort prune
+    }
+  }
+
   private safeUnlink(targetPath: string): boolean {
     try {
-      const stat = lstatSync(targetPath);
+      const realDir = this.assertConfinedDirNoSymlinks(false);
+      if (realDir === null) {
+        return false;
+      }
+      const safeTarget = this.resolveValidatedTargetInDir(targetPath, realDir);
+      const stat = lstatSync(safeTarget);
       if (stat.isSymbolicLink() || !stat.isFile()) {
         logger.warn('Refusing to unlink non-regular or symlink cache file');
         return false;
       }
-      unlinkSync(targetPath);
+      unlinkSync(safeTarget);
       logger.info('Deleted cache file');
       return true;
     } catch (error) {

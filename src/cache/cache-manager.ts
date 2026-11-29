@@ -7,28 +7,34 @@ import {
 } from '../core/cache-state.js';
 import { MemoryStore } from './memory-store.js';
 import { FileStore } from './file-store.js';
+import { APIError } from '../utils/errors.js';
 import { logger } from '../utils/logger.js';
 
 export interface GetOrRefreshOptions<T> {
   ttl?: number;
+  resolveTtl?: (value: T) => number;
   source?: CacheEntry<T>['source'];
   forceRefresh?: boolean;
   allowStaleOnError?: boolean;
   shouldCache?: (value: T) => boolean;
+  signal?: AbortSignal;
 }
 
 interface InFlightRecord {
   readonly id: symbol;
   readonly promise: Promise<unknown>;
   readonly epoch: number;
+  readonly abortController: AbortController;
+  activeWaiters: number;
+  settled: boolean;
 }
 
 /**
  * Two-tier cache manager with:
  * - Bounded LRU L1 MemoryStore + stale grace retention
  * - Durable atomic L2 FileStore
- * - Single-flight refresh coalescing per key
- * - Monotonic epoch invalidation guard against stale-writeback races
+ * - Single-flight refresh coalescing per key with ref-counted caller abort isolation
+ * - Monotonic epoch invalidation guard preventing stale-join and stale-writeback races
  */
 export class CacheManager {
   private readonly memoryStore: MemoryStore;
@@ -36,6 +42,7 @@ export class CacheManager {
   private metadata: CacheMetadata;
   private readonly config: CacheConfig;
   private readonly now: () => number;
+  private readonly maxKeyEpochs: number;
   private persistTimer?: NodeJS.Timeout;
 
   private globalEpoch = 0;
@@ -50,6 +57,7 @@ export class CacheManager {
       staleGraceMs: config.staleGraceMs,
       now: this.now,
     });
+    this.maxKeyEpochs = Math.max(CACHE_DEFAULTS.maxKeyEpochs, this.memoryStore.capacity() * 2);
     this.fileStore = config.persistPath
       ? new FileStore(config.persistPath, {
           maxFileSizeBytes: config.maxFileSizeBytes,
@@ -84,18 +92,26 @@ export class CacheManager {
 
   /**
    * Read-through with canonical single-flight coalescing, epoch invalidation guard,
-   * and optional stale-on-error fallback.
+   * caller-abort isolation, and optional stale-on-error fallback.
    */
   async getOrRefresh<T>(
     key: string,
-    fetcher: () => Promise<T>,
+    fetcher: (signal?: AbortSignal) => Promise<T>,
     options: GetOrRefreshOptions<T> = {}
   ): Promise<T> {
+    if (options.signal?.aborted) {
+      throw new APIError('Request aborted by caller', undefined, undefined, false);
+    }
+
     const inspected = this.memoryStore.inspect<T>(key);
+    const currentEpoch = this.getKeyEpoch(key);
     const existingFlight = this.inFlight.get(key);
+    const activeFlight =
+      existingFlight && existingFlight.epoch === currentEpoch ? existingFlight : undefined;
+
     const decision = decideSingleFlightRead(
       inspected.state,
-      existingFlight !== undefined,
+      activeFlight !== undefined,
       options.forceRefresh ?? false
     );
 
@@ -106,55 +122,94 @@ export class CacheManager {
 
     this.metadata.cache_misses++;
 
-    if (decision.action === 'join_inflight' && existingFlight) {
-      return (await existingFlight.promise) as T;
+    if (decision.action === 'join_inflight' && activeFlight) {
+      return this.attachCallerToFlight<T>(activeFlight, options.signal);
     }
 
-    // Start single-flight upstream refresh
-    const startEpoch = this.getKeyEpoch(key);
-    const ttl = options.ttl ?? this.config.defaultTTL;
+    if (!decision.startsUpstreamFetch) {
+      throw new APIError('Invalid cache single-flight read decision', undefined, undefined, false);
+    }
+
+    // Start single-flight upstream refresh per canonical transition table
+    const startTransition = transitionCacheState(inspected.state, 'refresh_start');
+    const startEpoch = currentEpoch;
+    const defaultTtl = options.ttl ?? this.config.defaultTTL;
     const source = options.source ?? 'merged';
     const allowStaleOnError = options.allowStaleOnError ?? true;
 
     const flightId = Symbol('inflight');
+    const abortController = new AbortController();
 
-    const refreshPromise = (async (): Promise<T> => {
+    let resolveFlight!: (value: T) => void;
+    let rejectFlight!: (reason?: unknown) => void;
+    const flightPromise = new Promise<T>((resolve, reject) => {
+      resolveFlight = resolve;
+      rejectFlight = reject;
+    });
+    // Prevent UnhandledPromiseRejection if all callers abort before the shared fetch rejects
+    flightPromise.catch(() => undefined);
+
+    const flightRecord: InFlightRecord = {
+      id: flightId,
+      promise: flightPromise,
+      epoch: startEpoch,
+      abortController,
+      activeWaiters: 0,
+      settled: false,
+    };
+
+    // Register BEFORE invoking fetcher so a synchronous fetcher() throw can NEVER poison inFlight
+    this.inFlight.set(key, flightRecord);
+    const callerPromise = this.attachCallerToFlight<T>(flightRecord, options.signal);
+
+    void (async () => {
+      let clearInFlightAfterSettle = true;
       try {
-        const freshValue = await fetcher();
+        const freshValue = await fetcher(abortController.signal);
         const sameEpoch = this.getKeyEpoch(key) === startEpoch;
         const transition = transitionCacheState(
-          'refreshing',
+          startTransition.nextState,
           sameEpoch ? 'refresh_succeed_same_epoch' : 'refresh_succeed_stale_epoch'
         );
+        clearInFlightAfterSettle = transition.clearInFlight;
 
-        if (transition.writeCache && (options.shouldCache ? options.shouldCache(freshValue) : true)) {
+        if (
+          !abortController.signal.aborted &&
+          transition.writeCache &&
+          (options.shouldCache ? options.shouldCache(freshValue) : true)
+        ) {
+          const ttl = options.resolveTtl ? options.resolveTtl(freshValue) : defaultTtl;
           this.memoryStore.set(key, freshValue, ttl, source);
         }
-        return freshValue;
+        resolveFlight(freshValue);
       } catch (error) {
         const sameEpoch = this.getKeyEpoch(key) === startEpoch;
-        const staleValue = sameEpoch ? this.memoryStore.getStale<T>(key) : null;
+        const staleValue =
+          sameEpoch && !abortController.signal.aborted
+            ? this.memoryStore.getStale<T>(key)
+            : null;
         const hasStale = staleValue !== null;
         const transition = transitionCacheState(
-          'refreshing',
+          startTransition.nextState,
           hasStale ? 'refresh_fail_with_stale' : 'refresh_fail_no_stale'
         );
+        clearInFlightAfterSettle = transition.clearInFlight;
 
         if (allowStaleOnError && transition.serveStale && staleValue !== null) {
           logger.warn('Serving stale cache entry after upstream refresh failure', { key });
-          return staleValue;
+          resolveFlight(staleValue);
+        } else {
+          rejectFlight(error);
         }
-        throw error;
       } finally {
-        if (this.inFlight.get(key)?.id === flightId) {
+        flightRecord.settled = true;
+        if (clearInFlightAfterSettle && this.inFlight.get(key)?.id === flightId) {
           this.inFlight.delete(key);
         }
       }
     })();
 
-    this.inFlight.set(key, { id: flightId, promise: refreshPromise, epoch: startEpoch });
-
-    return refreshPromise;
+    return callerPromise;
   }
 
   /**
@@ -214,25 +269,50 @@ export class CacheManager {
   }
 
   /**
-   * Delete a specific key and bump its invalidation epoch.
+   * Delete a specific key, bump its invalidation epoch, and detach any superseded in-flight fetch.
    */
   delete(key: string): boolean {
-    this.bumpKeyEpoch(key);
+    const hasMemory = this.memoryStore.hasStale(key);
+    const hasFlight = this.inFlight.has(key);
+    if (!hasMemory && !hasFlight) {
+      return false;
+    }
+
+    const fromState = hasFlight ? 'refreshing' : 'fresh';
+    const transition = transitionCacheState(fromState, 'invalidate');
+    if (transition.bumpEpoch) {
+      this.bumpKeyEpoch(key);
+    }
+    if (transition.clearInFlight) {
+      this.inFlight.delete(key);
+    }
     return this.memoryStore.delete(key);
   }
 
   /**
-   * Invalidate cache entries matching a pattern and bump epochs to block stale in-flight writebacks.
+   * Invalidate cache entries matching a pattern, bump epochs, and detach superseded in-flight fetches.
+   * Stateful RegExp flags (`g`, `y`) are stripped on a local clone so no keys are skipped.
    */
   invalidate(pattern: string | RegExp): number {
     let count = 0;
     const allKeys = new Set<string>([...this.memoryStore.keys(), ...this.inFlight.keys()]);
+    const safeRegex =
+      typeof pattern === 'string'
+        ? null
+        : new RegExp(pattern.source, pattern.flags.replace(/[gy]/g, ''));
 
     for (const key of allKeys) {
       const matches =
-        typeof pattern === 'string' ? key.includes(pattern) : pattern.test(key);
+        typeof pattern === 'string' ? key.includes(pattern) : safeRegex!.test(key);
       if (matches) {
-        this.bumpKeyEpoch(key);
+        const fromState = this.inFlight.has(key) ? 'refreshing' : 'fresh';
+        const transition = transitionCacheState(fromState, 'invalidate');
+        if (transition.bumpEpoch) {
+          this.bumpKeyEpoch(key);
+        }
+        if (transition.clearInFlight) {
+          this.inFlight.delete(key);
+        }
         if (this.memoryStore.delete(key)) {
           count++;
         }
@@ -244,10 +324,17 @@ export class CacheManager {
   }
 
   /**
-   * Clear all cache entries and bump the global invalidation epoch.
+   * Clear all cache entries, advance global epoch monotonically (compacting keyEpochs),
+   * and detach all superseded in-flight fetches.
    */
   clear(): void {
-    this.globalEpoch++;
+    const transition = transitionCacheState('fresh', 'invalidate');
+    if (transition.bumpEpoch) {
+      this.compactKeyEpochs();
+    }
+    if (transition.clearInFlight) {
+      this.inFlight.clear();
+    }
     this.memoryStore.clear();
     logger.info('Cleared all cache entries');
   }
@@ -257,6 +344,13 @@ export class CacheManager {
    */
   getKeyEpoch(key: string): number {
     return this.globalEpoch + (this.keyEpochs.get(key) ?? 0);
+  }
+
+  /**
+   * Number of tracked per-key epoch entries (bounded; for observability and testing).
+   */
+  getKeyEpochCount(): number {
+    return this.keyEpochs.size;
   }
 
   /**
@@ -330,9 +424,76 @@ export class CacheManager {
     this.persistToDisk();
   }
 
+  private attachCallerToFlight<T>(flight: InFlightRecord, signal?: AbortSignal): Promise<T> {
+    if (signal?.aborted) {
+      return Promise.reject(new APIError('Request aborted by caller', undefined, undefined, false));
+    }
+
+    flight.activeWaiters++;
+    let released = false;
+    const releaseWaiter = (abortedByCaller: boolean) => {
+      if (released) {
+        return;
+      }
+      released = true;
+      flight.activeWaiters = Math.max(0, flight.activeWaiters - 1);
+      if (abortedByCaller && flight.activeWaiters === 0 && !flight.settled) {
+        flight.abortController.abort();
+      }
+    };
+
+    if (!signal) {
+      return (flight.promise as Promise<T>).finally(() => {
+        releaseWaiter(false);
+      });
+    }
+
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => {
+        releaseWaiter(true);
+        reject(new APIError('Request aborted by caller', undefined, undefined, false));
+      };
+
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+
+      signal.addEventListener('abort', onAbort, { once: true });
+
+      (flight.promise as Promise<T>).then(
+        (value) => {
+          signal.removeEventListener('abort', onAbort);
+          releaseWaiter(false);
+          resolve(value);
+        },
+        (error) => {
+          signal.removeEventListener('abort', onAbort);
+          releaseWaiter(false);
+          reject(error);
+        }
+      );
+    });
+  }
+
   private bumpKeyEpoch(key: string): void {
+    if (!this.keyEpochs.has(key) && this.keyEpochs.size >= this.maxKeyEpochs) {
+      this.compactKeyEpochs();
+      return;
+    }
     const next = (this.keyEpochs.get(key) ?? 0) + 1;
     this.keyEpochs.set(key, next);
+  }
+
+  private compactKeyEpochs(): void {
+    let maxDelta = 0;
+    for (const delta of this.keyEpochs.values()) {
+      if (delta > maxDelta) {
+        maxDelta = delta;
+      }
+    }
+    this.globalEpoch += maxDelta + 1;
+    this.keyEpochs.clear();
   }
 
   private checkDailyReset(): void {

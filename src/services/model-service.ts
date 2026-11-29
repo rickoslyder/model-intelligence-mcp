@@ -19,11 +19,14 @@ export interface ModelServiceDeps {
 
 interface SourceFetchOutcome {
   readonly ok: boolean;
+  readonly fresh: boolean;
   readonly models: UnifiedModel[];
 }
 
 const ALL_MODELS_CACHE_KEY = 'all_models';
 const AA_MODELS_CACHE_KEY = 'aa_models';
+const OR_MODELS_CACHE_KEY = 'or_models';
+const DEGRADED_MODELS_TTL_MS = 5 * 60 * 1000; // 5 minutes when merging stale/partial source data
 
 /**
  * Central service for model data aggregation, single-flight caching, and deterministic querying.
@@ -42,26 +45,38 @@ export class ModelService {
   /**
    * Get all models with full data.
    * Uses CacheManager single-flight coalescing + epoch guard + stale-on-error fallback.
+   * Preserves stale AA/OR source data across partial transient outages with shorter degraded TTL.
    */
-  async getAllModels(forceRefresh = false): Promise<UnifiedModel[]> {
+  async getAllModels(forceRefresh = false, signal?: AbortSignal): Promise<UnifiedModel[]> {
+    let usedDegradedData = false;
+
     return this.cache.getOrRefresh<UnifiedModel[]>(
       ALL_MODELS_CACHE_KEY,
-      async () => {
+      async (sharedSignal) => {
+        usedDegradedData = false;
         const [aaOutcome, orOutcome] = await Promise.all([
-          this.fetchAAModels(),
-          this.fetchORModels(),
+          this.fetchAAModels(sharedSignal),
+          this.fetchORModels(sharedSignal),
         ]);
 
-        // If both upstream sources failed and we have stale data, fail so CacheManager serves stale
-        if (!aaOutcome.ok && !orOutcome.ok) {
+        if (sharedSignal?.aborted) {
+          throw new APIError('Request aborted by caller', undefined, undefined, false);
+        }
+
+        // If BOTH upstream sources failed fresh fetch and we have stale merged data, fail so CacheManager serves stale
+        if (!aaOutcome.fresh && !orOutcome.fresh) {
           if (this.cache.getStale<UnifiedModel[]>(ALL_MODELS_CACHE_KEY) !== null) {
             throw new APIError('All upstream model sources failed; falling back to stale cache');
           }
-          return [];
+          if (!aaOutcome.ok && !orOutcome.ok) {
+            return [];
+          }
         }
 
+        usedDegradedData = !aaOutcome.fresh || !orOutcome.fresh;
+
         const merged = this.mergeModelLists(aaOutcome.models, orOutcome.models);
-        if (merged.length > 0) {
+        if (merged.length > 0 && (!usedDegradedData || this.cache.getMetadata().last_full_refresh === 0)) {
           this.cache.recordModelRefresh(merged.length);
         }
 
@@ -69,16 +84,19 @@ export class ModelService {
           aaCount: aaOutcome.models.length,
           orCount: orOutcome.models.length,
           mergedCount: merged.length,
+          degraded: usedDegradedData,
         });
 
         return merged;
       },
       {
         ttl: TTL.MODELS,
+        resolveTtl: () => (usedDegradedData ? DEGRADED_MODELS_TTL_MS : TTL.MODELS),
         source: 'merged',
         forceRefresh,
         allowStaleOnError: true,
         shouldCache: (models) => models.length > 0,
+        signal,
       }
     );
   }
@@ -135,16 +153,36 @@ export class ModelService {
     const allModels = await this.getAllModels();
 
     return allModels.filter((model) => {
-      if (filters.maxPrice !== undefined && model.pricing.output > filters.maxPrice) {
+      if (
+        filters.maxPrice !== undefined &&
+        (!Number.isFinite(model.pricing.output) ||
+          model.pricing.output < 0 ||
+          model.pricing.output > filters.maxPrice)
+      ) {
         return false;
       }
-      if (filters.minPrice !== undefined && model.pricing.output < filters.minPrice) {
+      if (
+        filters.minPrice !== undefined &&
+        (!Number.isFinite(model.pricing.output) ||
+          model.pricing.output < 0 ||
+          model.pricing.output < filters.minPrice)
+      ) {
         return false;
       }
-      if (filters.minContext !== undefined && model.context_window < filters.minContext) {
+      if (
+        filters.minContext !== undefined &&
+        (!Number.isFinite(model.context_window) ||
+          model.context_window < 0 ||
+          model.context_window < filters.minContext)
+      ) {
         return false;
       }
-      if (filters.maxContext !== undefined && model.context_window > filters.maxContext) {
+      if (
+        filters.maxContext !== undefined &&
+        (!Number.isFinite(model.context_window) ||
+          model.context_window < 0 ||
+          model.context_window > filters.maxContext)
+      ) {
         return false;
       }
 
@@ -276,36 +314,65 @@ export class ModelService {
     return merged;
   }
 
-  private async fetchAAModels(): Promise<SourceFetchOutcome> {
+  private async fetchAAModels(signal?: AbortSignal): Promise<SourceFetchOutcome> {
     try {
-      const raw = await this.aaClient.getModels();
+      const raw = await this.aaClient.getModels(signal);
       this.cache.recordAARequest();
       const normalized = raw.map(normalizeAAModel);
       if (normalized.length > 0) {
         this.cache.set(AA_MODELS_CACHE_KEY, normalized, TTL.MODELS, 'artificial_analysis');
       }
-      return { ok: true, models: normalized };
+      return { ok: true, fresh: true, models: normalized };
     } catch (error) {
-      if (error instanceof RateLimitError) {
-        logger.warn('AA rate limit hit, using cached data');
-        const cached = this.cache.getStale<UnifiedModel[]>(AA_MODELS_CACHE_KEY);
-        if (cached) {
-          return { ok: true, models: cached };
-        }
-        return { ok: false, models: [] };
+      if (signal?.aborted) {
+        return { ok: false, fresh: false, models: [] };
       }
-      logger.error('Failed to fetch AA models', { error: getErrorMessage(error) });
-      return { ok: false, models: [] };
+
+      const cached = this.cache.getStale<UnifiedModel[]>(AA_MODELS_CACHE_KEY);
+      if (error instanceof RateLimitError) {
+        logger.warn('AA rate limit hit, checking stale cached AA data');
+      } else {
+        logger.error('Failed to fetch AA models, checking stale cached AA data', {
+          error: getErrorMessage(error),
+        });
+      }
+
+      if (cached && cached.length > 0) {
+        logger.warn('Serving stale cached AA models to preserve benchmark data', {
+          count: cached.length,
+        });
+        return { ok: true, fresh: false, models: cached };
+      }
+
+      return { ok: false, fresh: false, models: [] };
     }
   }
 
-  private async fetchORModels(): Promise<SourceFetchOutcome> {
+  private async fetchORModels(signal?: AbortSignal): Promise<SourceFetchOutcome> {
     try {
-      const raw = await this.orClient.getModels();
-      return { ok: true, models: raw.map(normalizeORModel) };
+      const raw = await this.orClient.getModels(false, signal);
+      const normalized = raw.map(normalizeORModel);
+      if (normalized.length > 0) {
+        this.cache.set(OR_MODELS_CACHE_KEY, normalized, TTL.MODELS, 'openrouter');
+      }
+      return { ok: true, fresh: true, models: normalized };
     } catch (error) {
-      logger.error('Failed to fetch OR models', { error: getErrorMessage(error) });
-      return { ok: false, models: [] };
+      if (signal?.aborted) {
+        return { ok: false, fresh: false, models: [] };
+      }
+
+      logger.error('Failed to fetch OR models, checking stale cached OR data', {
+        error: getErrorMessage(error),
+      });
+      const cached = this.cache.getStale<UnifiedModel[]>(OR_MODELS_CACHE_KEY);
+      if (cached && cached.length > 0) {
+        logger.warn('Serving stale cached OR models during transient outage', {
+          count: cached.length,
+        });
+        return { ok: true, fresh: false, models: cached };
+      }
+
+      return { ok: false, fresh: false, models: [] };
     }
   }
 

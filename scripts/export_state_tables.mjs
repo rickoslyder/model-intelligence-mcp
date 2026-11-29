@@ -3,8 +3,9 @@
  * Live-export canonical Layer-0 production tables from src/core/*.ts into
  * formal/lean/ModelIntelTables/Generated.lean.
  *
- * Bare Node (>=22 native TS type stripping), zero external dependencies,
- * imports LIVE production code directly (never a shadow copy).
+ * Requires Node >= 22.18 (native TypeScript type stripping) when run directly via
+ * `node scripts/export_state_tables.mjs` (compiled server `dist/index.js` supports Node >= 18).
+ * Imports LIVE production code directly (never a shadow copy).
  *
  * Usage:
  *   node scripts/export_state_tables.mjs          # write Generated.lean
@@ -15,34 +16,43 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import {
+const [major, minor] = process.versions.node.split('.').map((n) => Number.parseInt(n, 10));
+if (major < 22 || (major === 22 && minor < 18)) {
+  console.error(
+    `ERROR: scripts/export_state_tables.mjs requires Node >= 22.18 for native TypeScript type stripping (detected Node ${process.versions.node}).\n` +
+      'The compiled MCP server (dist/index.js) supports Node >= 18; use Node 22.18+ (or `npx tsx scripts/export_state_tables.mjs`) to run this table exporter.'
+  );
+  process.exit(1);
+}
+
+const {
   CACHE_STATES,
   CACHE_READ_ACTIONS,
   CACHE_EVENTS,
   CACHE_DEFAULTS,
   CACHE_READ_DECISION_TABLE,
   CACHE_TRANSITION_TABLE,
-} from '../src/core/cache-state.ts';
+} = await import('../src/core/cache-state.ts');
 
-import {
+const {
   HTTP_OUTCOMES,
   RETRY_BACKOFF_KINDS,
   HTTP_POLICY_TABLE,
   HTTP_LIMITS,
-} from '../src/core/http-policy.ts';
+} = await import('../src/core/http-policy.ts');
 
-import {
+const {
   SORT_FIELDS,
   CURRENCIES,
   RANKING_SORT_POLICY_TABLE,
   RANKING_CONSTANTS,
   CURRENCY_RATE_BPS,
-} from '../src/core/ranking-policy.ts';
+} = await import('../src/core/ranking-policy.ts');
 
-import {
+const {
   TOOL_NAMES,
   TOOL_POLICY_TABLE,
-} from '../src/core/tool-policy.ts';
+} = await import('../src/core/tool-policy.ts');
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -127,6 +137,8 @@ function generateLeanSource() {
   out.push('');
   out.push(`def cacheMaxEntries : Nat := ${CACHE_DEFAULTS.maxEntries}`);
   out.push(`def cacheMaxFileSizeBytes : Nat := ${CACHE_DEFAULTS.maxFileSizeBytes}`);
+  out.push(`def cacheMaxQuarantineFiles : Nat := ${CACHE_DEFAULTS.maxQuarantineFiles}`);
+  out.push(`def cacheMaxKeyEpochs : Nat := ${CACHE_DEFAULTS.maxKeyEpochs}`);
   out.push('');
 
   // 2. HTTP Policy
@@ -227,7 +239,6 @@ function generateLeanSource() {
   out.push('  defaultLimit : Nat');
   out.push('  maxLimit : Nat');
   out.push('  maxInputLength : Nat');
-  out.push('  requiresModelLookup : Bool');
   out.push('  readOnly : Bool');
   out.push('  deriving DecidableEq, Repr');
   out.push('');
@@ -236,7 +247,7 @@ function generateLeanSource() {
   for (const tool of TOOL_NAMES) {
     const p = TOOL_POLICY_TABLE[tool];
     out.push(
-      `  | .${tool} => { minItems := ${p.minItems}, maxItems := ${p.maxItems}, defaultLimit := ${p.defaultLimit}, maxLimit := ${p.maxLimit}, maxInputLength := ${p.maxInputLength}, requiresModelLookup := ${leanBool(p.requiresModelLookup)}, readOnly := ${leanBool(p.readOnly)} }`
+      `  | .${tool} => { minItems := ${p.minItems}, maxItems := ${p.maxItems}, defaultLimit := ${p.defaultLimit}, maxLimit := ${p.maxLimit}, maxInputLength := ${p.maxInputLength}, readOnly := ${leanBool(p.readOnly)} }`
     );
   }
   out.push('');

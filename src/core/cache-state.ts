@@ -26,7 +26,6 @@ export const CACHE_READ_ACTIONS = [
   'serve_fresh',
   'start_refresh',
   'join_inflight',
-  'serve_stale_on_error',
 ] as const;
 
 export type CacheReadAction = (typeof CACHE_READ_ACTIONS)[number];
@@ -66,6 +65,8 @@ export const CACHE_DEFAULTS = {
   maxFileSizeBytes: 16 * 1024 * 1024,
   staleGraceMs: 24 * 60 * 60 * 1000,
   persistIntervalMs: 5 * 60 * 1000,
+  maxQuarantineFiles: 5,
+  maxKeyEpochs: 1000,
 } as const;
 
 /**
@@ -214,7 +215,7 @@ export function transitionCacheState(
         nextState: 'empty',
         writeCache: false,
         serveStale: false,
-        clearInFlight: false,
+        clearInFlight: true,
         bumpEpoch: true,
       };
 

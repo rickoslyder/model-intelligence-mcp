@@ -9,7 +9,8 @@ const PATH_REDACTED = '[PATH]';
 const registeredSecrets = new Set<string>();
 
 /**
- * Register a runtime secret (e.g., API key) so it is always scrubbed from logs and errors.
+ * Register a runtime secret (e.g., API key) so it is always scrubbed from logs and errors
+ * in both raw and URL-encoded forms.
  */
 export function registerSecret(secret: string | undefined): void {
   if (typeof secret !== 'string') {
@@ -18,6 +19,10 @@ export function registerSecret(secret: string | undefined): void {
   const trimmed = secret.trim();
   if (trimmed.length >= 4) {
     registeredSecrets.add(trimmed);
+    const encoded = encodeURIComponent(trimmed);
+    if (encoded !== trimmed && encoded.length >= 4) {
+      registeredSecrets.add(encoded);
+    }
   }
 }
 
@@ -38,11 +43,18 @@ function escapeRegExp(literal: string): string {
 export function redactSecrets(input: string, extraSecrets: readonly string[] = []): string {
   let output = input;
 
-  // 1. Exact registered + caller-provided secrets (longest first to avoid partial match leakage)
+  // 1. Exact registered + caller-provided secrets (raw & URL-encoded, longest first)
   const allSecrets = new Set<string>(registeredSecrets);
   for (const s of extraSecrets) {
-    if (typeof s === 'string' && s.trim().length >= 4) {
-      allSecrets.add(s.trim());
+    if (typeof s === 'string') {
+      const trimmed = s.trim();
+      if (trimmed.length >= 4) {
+        allSecrets.add(trimmed);
+        const encoded = encodeURIComponent(trimmed);
+        if (encoded !== trimmed && encoded.length >= 4) {
+          allSecrets.add(encoded);
+        }
+      }
     }
   }
 
@@ -51,10 +63,10 @@ export function redactSecrets(input: string, extraSecrets: readonly string[] = [
     output = output.replace(new RegExp(escapeRegExp(secret), 'g'), REDACTED);
   }
 
-  // 2. Pattern-based redaction for Authorization / API key headers & query parameters
+  // 2. Pattern-based redaction for Authorization / API key headers, JSON & query parameters
   output = output
     .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, `$1${REDACTED}`)
-    .replace(/\b(x-api-key\s*[:=]\s*)([^\s,;'"`{}]+)/gi, `$1${REDACTED}`)
+    .replace(/(["']?\bx-api-key["']?\s*[:=]\s*["']?)([^"'\s,;{}]+)/gi, `$1${REDACTED}`)
     .replace(/([?&](?:api[_-]?key|token|secret|key)=)([^&\s]+)/gi, `$1${REDACTED}`)
     .replace(/\bsk-or-v1-[A-Za-z0-9_-]{8,}/g, REDACTED)
     .replace(/\baa_[A-Za-z0-9_-]{8,}/g, REDACTED);
@@ -67,10 +79,13 @@ export function redactSecrets(input: string, extraSecrets: readonly string[] = [
  */
 export function redactFilePaths(input: string): string {
   return input
-    .replace(/(?:^|[\s('"`])\/(?:home|Users|root|tmp|var|etc|opt|srv|private)\/[^\s)'"`,;]+/g, (m) => {
-      const prefix = m.startsWith('/') ? '' : m[0];
-      return `${prefix}${PATH_REDACTED}`;
-    })
+    .replace(
+      /(?:^|[\s('"`])\/(?:home|Users|root|tmp|var|etc|opt|srv|private|app|mnt|data|usr|run|workspace)\/[^\s)'"`,;]+/g,
+      (m) => {
+        const prefix = m.startsWith('/') ? '' : m[0];
+        return `${prefix}${PATH_REDACTED}`;
+      }
+    )
     .replace(/[A-Za-z]:\\[^\s)'"`,;]+/g, PATH_REDACTED);
 }
 
@@ -88,6 +103,7 @@ const SENSITIVE_KEY_PATTERN = /(?:api[_-]?key|authorization|secret|token|passwor
 
 /**
  * Recursively redact secrets inside structured log/metadata objects with depth guard.
+ * Properly serializes Error instances (name, message, redacted cause) without leaking stack traces.
  */
 export function redactStructuredData(
   value: unknown,
@@ -102,6 +118,17 @@ export function redactStructuredData(
   }
   if (value === null || typeof value !== 'object') {
     return value;
+  }
+  if (value instanceof Error) {
+    const out: Record<string, unknown> = {
+      name: sanitizeExternalErrorMessage(value.name, extraSecrets),
+      message: sanitizeExternalErrorMessage(value.message, extraSecrets),
+    };
+    const errorWithCause = value as Error & { cause?: unknown };
+    if (errorWithCause.cause !== undefined) {
+      out.cause = redactStructuredData(errorWithCause.cause, extraSecrets, depth + 1);
+    }
+    return out;
   }
   if (Array.isArray(value)) {
     return value.map((item) => redactStructuredData(item, extraSecrets, depth + 1));

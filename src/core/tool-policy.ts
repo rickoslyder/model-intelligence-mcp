@@ -22,7 +22,6 @@ export interface ToolPolicy {
   readonly defaultLimit: number;
   readonly maxLimit: number;
   readonly maxInputLength: number;
-  readonly requiresModelLookup: boolean;
   readonly readOnly: boolean;
 }
 
@@ -34,7 +33,6 @@ export const TOOL_POLICY_TABLE: Readonly<Record<ToolName, ToolPolicy>> = {
     defaultLimit: 5,
     maxLimit: 20,
     maxInputLength: 1000,
-    requiresModelLookup: false,
     readOnly: true,
   },
   get_model_pricing: {
@@ -44,7 +42,6 @@ export const TOOL_POLICY_TABLE: Readonly<Record<ToolName, ToolPolicy>> = {
     defaultLimit: 0,
     maxLimit: 0,
     maxInputLength: 200,
-    requiresModelLookup: true,
     readOnly: true,
   },
   get_model_capabilities: {
@@ -54,7 +51,6 @@ export const TOOL_POLICY_TABLE: Readonly<Record<ToolName, ToolPolicy>> = {
     defaultLimit: 0,
     maxLimit: 0,
     maxInputLength: 200,
-    requiresModelLookup: true,
     readOnly: true,
   },
   get_model_benchmarks: {
@@ -64,7 +60,6 @@ export const TOOL_POLICY_TABLE: Readonly<Record<ToolName, ToolPolicy>> = {
     defaultLimit: 0,
     maxLimit: 0,
     maxInputLength: 200,
-    requiresModelLookup: true,
     readOnly: true,
   },
   list_models: {
@@ -74,7 +69,6 @@ export const TOOL_POLICY_TABLE: Readonly<Record<ToolName, ToolPolicy>> = {
     defaultLimit: 50,
     maxLimit: 200,
     maxInputLength: 100,
-    requiresModelLookup: false,
     readOnly: true,
   },
   compare_models: {
@@ -84,7 +78,6 @@ export const TOOL_POLICY_TABLE: Readonly<Record<ToolName, ToolPolicy>> = {
     defaultLimit: 0,
     maxLimit: 0,
     maxInputLength: 200,
-    requiresModelLookup: true,
     readOnly: true,
   },
 };
@@ -107,6 +100,9 @@ Examples:
 - "fastest model with vision support"
 - "cheapest Claude model"
 - "compare gpt-4o vs claude-3.5-sonnet for coding"`,
+    annotations: {
+      readOnlyHint: TOOL_POLICY_TABLE.consult_model_database.readOnly,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -131,6 +127,9 @@ Examples:
   {
     name: 'get_model_pricing',
     description: 'Get detailed pricing for specific models. Returns input/output costs per 1M tokens.',
+    annotations: {
+      readOnlyHint: TOOL_POLICY_TABLE.get_model_pricing.readOnly,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -154,6 +153,9 @@ Examples:
   {
     name: 'get_model_capabilities',
     description: 'Get capability details: context window, vision, function calling, modalities.',
+    annotations: {
+      readOnlyHint: TOOL_POLICY_TABLE.get_model_capabilities.readOnly,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -168,6 +170,9 @@ Examples:
   {
     name: 'get_model_benchmarks',
     description: 'Get benchmark scores: Intelligence Index, Coding Index, Math Index, Arena ELO, speed metrics.',
+    annotations: {
+      readOnlyHint: TOOL_POLICY_TABLE.get_model_benchmarks.readOnly,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -191,6 +196,9 @@ Examples:
   {
     name: 'list_models',
     description: 'List available models with optional filtering by provider, capability, price, context window.',
+    annotations: {
+      readOnlyHint: TOOL_POLICY_TABLE.list_models.readOnly,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -228,6 +236,9 @@ Examples:
   {
     name: 'compare_models',
     description: 'Side-by-side comparison of 2-5 models across pricing, capabilities, benchmarks, and speed.',
+    annotations: {
+      readOnlyHint: TOOL_POLICY_TABLE.compare_models.readOnly,
+    },
     inputSchema: {
       type: 'object',
       properties: {

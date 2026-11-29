@@ -2,6 +2,7 @@ import type { CacheEntry } from '../types/cache.js';
 import {
   CACHE_DEFAULTS,
   classifyCacheEntry,
+  transitionCacheState,
   type CacheLookupOutcome,
   type CacheState,
 } from '../core/cache-state.js';
@@ -68,9 +69,10 @@ export class MemoryStore {
       return { outcome: 'hit_stale', state: 'stale', entry };
     }
 
-    // Past stale grace window: evict completely
+    // Past stale grace window: evict completely per canonical transition table
+    const evictTransition = transitionCacheState('stale', 'evict');
     this.store.delete(key);
-    return { outcome: 'miss', state: 'empty', entry: null };
+    return { outcome: 'miss', state: evictTransition.nextState, entry: null };
   }
 
   /**
@@ -237,14 +239,20 @@ export class MemoryStore {
     // Prefer evicting the oldest expired/stale entry first
     for (const [k, entry] of this.store.entries()) {
       if (nowMs > entry.expires_at) {
-        this.store.delete(k);
+        const transition = transitionCacheState('stale', 'evict');
+        if (transition.nextState === 'empty') {
+          this.store.delete(k);
+        }
         return;
       }
     }
     // Otherwise evict least-recently-used entry (head of Map insertion order)
     const oldestKey = this.store.keys().next().value;
     if (oldestKey !== undefined) {
-      this.store.delete(oldestKey);
+      const transition = transitionCacheState('fresh', 'evict');
+      if (transition.nextState === 'empty') {
+        this.store.delete(oldestKey);
+      }
     }
   }
 }

@@ -9,10 +9,10 @@ import {
 } from '../core/http-policy.js';
 import { redactSecrets, registerSecret } from '../core/redact.js';
 import type { ValidationResult } from '../core/validators.js';
-import { APIError, getErrorMessage } from '../utils/errors.js';
+import { APIError, RateLimitError, getErrorMessage } from '../utils/errors.js';
 import { logger } from '../utils/logger.js';
 
-export type SleepFn = (ms: number) => Promise<void>;
+export type SleepFn = (ms: number, signal?: AbortSignal) => Promise<void>;
 
 export interface BaseClientConfig {
   baseUrl: string;
@@ -32,9 +32,27 @@ export interface FetchOptions {
   body?: unknown;
   timeout?: number;
   signal?: AbortSignal;
+  onRetryAttempt?: () => void;
 }
 
-const defaultSleep: SleepFn = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const defaultSleep: SleepFn = (ms, signal) => {
+  if (signal?.aborted) {
+    return Promise.reject(new APIError('Request aborted by caller', undefined, undefined, false));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new APIError('Request aborted by caller', undefined, undefined, false));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+};
 
 /**
  * Hardened base HTTP client — sole production owner of `fetch()`.
@@ -69,8 +87,10 @@ export class BaseClient {
     this.sleepFn = config.sleep ?? defaultSleep;
     this.now = config.now ?? (() => Date.now());
 
-    // Fail closed if baseUrl violates HTTPS / SSRF / host allowlist policy
-    const validated = validateOutboundUrl(config.baseUrl, this.allowedHosts);
+    // Fail closed if baseUrl violates HTTPS / SSRF / host allowlist / query-free policy
+    const validated = validateOutboundUrl(config.baseUrl, this.allowedHosts, {
+      disallowQueryOrHash: true,
+    });
     if (!validated.ok) {
       throw new APIError(`Invalid base URL: ${validated.reason ?? 'disallowed URL'}`);
     }
@@ -136,6 +156,10 @@ export class BaseClient {
         throw new APIError('Request aborted by caller', undefined, undefined, false);
       }
 
+      if (attempt > 0 && options.onRetryAttempt) {
+        options.onRetryAttempt();
+      }
+
       try {
         const response = await this.executeSingleFetch(
           safeUrl,
@@ -159,12 +183,13 @@ export class BaseClient {
         if (!policy.isSuccess) {
           await this.drainOrCancelBody(response);
 
-          if (outcome === 'redirect_3xx') {
+          if (policy.isSecurityBlock) {
             throw new APIError(
               `Blocked upstream redirect: HTTP ${response.status}`,
               response.status,
               undefined,
-              false
+              policy.retryable,
+              outcome
             );
           }
 
@@ -181,7 +206,7 @@ export class BaseClient {
               outcome,
               delay,
             });
-            await this.sleepFn(delay);
+            await this.sleepWithAbort(delay, options.signal);
             continue;
           }
 
@@ -189,7 +214,8 @@ export class BaseClient {
             this.redact(`API error: ${response.status} ${response.statusText}`),
             response.status,
             undefined,
-            policy.retryable
+            policy.retryable,
+            outcome
           );
         }
 
@@ -202,15 +228,24 @@ export class BaseClient {
             'Upstream returned invalid JSON payload',
             response.status,
             undefined,
-            false
+            false,
+            'invalid_payload'
           );
         }
       } catch (error) {
+        if (error instanceof RateLimitError) {
+          throw error;
+        }
         const normalized = this.normalizeCaughtError(error, timeout, options.signal);
         lastError = normalized.error;
         const policy = HTTP_POLICY_TABLE[normalized.outcome];
 
-        if (!policy.retryable || attempt >= this.maxRetries || options.signal?.aborted) {
+        if (
+          policy.isSecurityBlock ||
+          !policy.retryable ||
+          attempt >= this.maxRetries ||
+          options.signal?.aborted
+        ) {
           throw normalized.error;
         }
 
@@ -222,7 +257,7 @@ export class BaseClient {
           error: this.redact(getErrorMessage(normalized.error)),
           delay,
         });
-        await this.sleepFn(delay);
+        await this.sleepWithAbort(delay, options.signal);
       }
     }
 
@@ -247,7 +282,39 @@ export class BaseClient {
     });
   }
 
+  private async sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) {
+      throw new APIError('Request aborted by caller', undefined, undefined, false);
+    }
+    if (!signal) {
+      await this.sleepFn(ms);
+      return;
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        reject(new APIError('Request aborted by caller', undefined, undefined, false));
+      };
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+      this.sleepFn(ms, signal).then(
+        () => {
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        },
+        (err) => {
+          signal.removeEventListener('abort', onAbort);
+          reject(err);
+        }
+      );
+    });
+  }
+
   private async readResponseTextWithCap(response: Response): Promise<string> {
+    const oversizedPolicy = HTTP_POLICY_TABLE.response_too_large;
     const contentLengthHeader = response.headers.get('content-length');
     if (contentLengthHeader) {
       const declaredLength = Number.parseInt(contentLengthHeader, 10);
@@ -257,7 +324,8 @@ export class BaseClient {
           `Upstream response exceeds size limit (${this.maxResponseBytes} bytes)`,
           response.status,
           undefined,
-          false
+          oversizedPolicy.retryable,
+          oversizedPolicy.outcome
         );
       }
     }
@@ -269,7 +337,8 @@ export class BaseClient {
           `Upstream response exceeds size limit (${this.maxResponseBytes} bytes)`,
           response.status,
           undefined,
-          false
+          oversizedPolicy.retryable,
+          oversizedPolicy.outcome
         );
       }
       return text;
@@ -293,7 +362,8 @@ export class BaseClient {
               `Upstream response exceeds size limit (${this.maxResponseBytes} bytes)`,
               response.status,
               undefined,
-              false
+              oversizedPolicy.retryable,
+              oversizedPolicy.outcome
             );
           }
           chunks.push(value);
@@ -322,6 +392,9 @@ export class BaseClient {
     callerSignal?: AbortSignal
   ): { error: APIError; outcome: HttpOutcome } {
     if (error instanceof APIError) {
+      if (error.outcome !== undefined) {
+        return { error, outcome: error.outcome };
+      }
       if (error.retryable === false) {
         const outcome: HttpOutcome =
           error.statusCode !== undefined ? classifyHttpStatus(error.statusCode) : 'invalid_payload';

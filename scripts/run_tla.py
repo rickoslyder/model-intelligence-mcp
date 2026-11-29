@@ -65,6 +65,12 @@ MODEL_RUNS: tuple[ModelRun, ...] = (
         expected_invariant="InFlightMatchesActiveFetch",
     ),
     ModelRun(
+        spec="CacheRefreshSingleFlight.tla",
+        cfg="CacheRefreshSingleFlight_BuggyStaleJoin.cfg",
+        expected_rc=12,
+        expected_invariant="NoStaleInFlightJoin",
+    ),
+    ModelRun(
         spec="FileCacheAtomicPersistence.tla",
         cfg="FileCacheAtomicPersistence_Fixed.cfg",
         expected_rc=0,

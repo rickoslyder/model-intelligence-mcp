@@ -91,10 +91,11 @@ theorem refresh_failure_clears_inflight_and_respects_stale :
       (cacheTransition s .refresh_fail_no_stale).writeCache = false := by
   intro s; cases s <;> decide
 
-/-- Explicit invalidation always bumps the generation epoch, empties state, and never writes cache. -/
+/-- Explicit invalidation always bumps the generation epoch, empties state, clears inflight, and never writes cache. -/
 theorem invalidate_bumps_epoch_and_empties :
     ∀ s : CacheState,
       (cacheTransition s .invalidate).bumpEpoch = true ∧
+      (cacheTransition s .invalidate).clearInFlight = true ∧
       (cacheTransition s .invalidate).nextState = .empty ∧
       (cacheTransition s .invalidate).writeCache = false := by
   intro s; cases s <;> decide
@@ -132,7 +133,7 @@ theorem only_ok_2xx_succeeds_and_4xx_non_retryable :
   refine ⟨?_, by decide, by decide⟩
   intro o; cases o <;> decide
 
-/-- HTTP resource caps and retry delay bounds are strictly positive and ordered. -/
+/-- HTTP and cache resource caps and retry delay bounds are strictly positive and ordered. -/
 theorem http_limits_well_formed :
     httpMaxResponseBytes > 0 ∧
     httpMaxRetriesCap > 0 ∧
@@ -141,7 +142,9 @@ theorem http_limits_well_formed :
     httpRateLimitBaseDelayMs > 0 ∧
     httpRateLimitBaseDelayMs ≤ httpRateLimitMaxDelayMs ∧
     cacheMaxEntries > 0 ∧
-    cacheMaxFileSizeBytes > 0 := by
+    cacheMaxFileSizeBytes > 0 ∧
+    cacheMaxQuarantineFiles > 0 ∧
+    cacheMaxKeyEpochs > 0 := by
   decide
 
 -- ============================================================================

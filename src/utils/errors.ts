@@ -1,3 +1,4 @@
+import type { HttpOutcome } from '../core/http-policy.js';
 import { sanitizeExternalErrorMessage } from '../core/redact.js';
 import type { ValidationResult } from '../core/validators.js';
 
@@ -10,7 +11,8 @@ export class APIError extends Error {
     message: string,
     public statusCode?: number,
     public source?: 'artificial_analysis' | 'openrouter',
-    public retryable?: boolean
+    public retryable?: boolean,
+    public outcome?: HttpOutcome
   ) {
     super(sanitizeExternalErrorMessage(message));
     this.name = 'APIError';

@@ -176,17 +176,30 @@ export function computeRetryDelayMs(
   );
 }
 
+const HTTP_DATE_PATTERN =
+  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),?\s+(?:\d{1,2}[\s-](?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[\s-]\d{2,4}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s{1,2}\d{1,2})\s+\d{2}:\d{2}:\d{2}\s+(?:GMT|\d{4})$/;
+
 /**
- * Parse Retry-After header value (delta-seconds or HTTP date) into bounded ms.
+ * Parse Retry-After header value (delta-seconds or RFC 9110 HTTP-date) into bounded ms.
+ * Strictly rejects negative integers and arbitrary non-HTTP-date strings.
  */
 export function parseRetryAfterMs(headerValue: string | null, nowMs: number): number | undefined {
   if (!headerValue) {
     return undefined;
   }
   const trimmed = headerValue.trim();
-  if (/^\d{1,6}$/.test(trimmed)) {
+  if (trimmed.length === 0 || trimmed.length > 64) {
+    return undefined;
+  }
+  if (/^\d+$/.test(trimmed)) {
+    if (trimmed.length > 9) {
+      return HTTP_LIMITS.rateLimitMaxDelayMs;
+    }
     const seconds = Number.parseInt(trimmed, 10);
     return Math.min(HTTP_LIMITS.rateLimitMaxDelayMs, seconds * 1000);
+  }
+  if (!HTTP_DATE_PATTERN.test(trimmed)) {
+    return undefined;
   }
   const parsedDate = Date.parse(trimmed);
   if (Number.isFinite(parsedDate)) {
@@ -194,6 +207,10 @@ export function parseRetryAfterMs(headerValue: string | null, nowMs: number): nu
     return Math.min(HTTP_LIMITS.rateLimitMaxDelayMs, delta);
   }
   return undefined;
+}
+
+export interface UrlValidationOptions {
+  readonly disallowQueryOrHash?: boolean;
 }
 
 export interface UrlValidationResult {
@@ -218,21 +235,27 @@ function isBlockedIpv4Tuple(a: number, b: number, c: number, d: number): boolean
   if (a === 169 && b === 254) return true;
   // 172.16.0.0/12 (RFC1918 private)
   if (a === 172 && b >= 16 && b <= 31) return true;
-  // 192.0.0.0/24, 192.0.2.0/24, 192.168.0.0/16
+  // 192.0.0.0/24, 192.0.2.0/24 (TEST-NET-1), 192.88.99.0/24 (6to4 relay), 192.168.0.0/16
   if (a === 192 && b === 168) return true;
   if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
-  // 198.18.0.0/15 (benchmarking)
+  if (a === 192 && b === 88 && c === 99) return true;
+  // 198.18.0.0/15 (benchmarking) and 198.51.100.0/24 (TEST-NET-2)
   if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  // 203.0.113.0/24 (TEST-NET-3)
+  if (a === 203 && b === 0 && c === 113) return true;
   // 224.0.0.0/4 multicast and 240.0.0.0/4 reserved / broadcast
   if (a >= 224) return true;
   return false;
 }
 
-function isBlockedHost(rawHost: string): boolean {
-  const host = rawHost.toLowerCase().replace(/\.$/, '');
-  if (!host) {
+export function isBlockedHost(rawHost: string): boolean {
+  const lower = rawHost.toLowerCase();
+  if (!lower || lower.startsWith('.') || lower.endsWith('.') || lower.includes('..')) {
     return true;
   }
+
+  const host = lower;
 
   // Block localhost and local-domain suffixes
   if (
@@ -244,38 +267,8 @@ function isBlockedHost(rawHost: string): boolean {
     return true;
   }
 
-  // IPv6 literals appear bracketed in URL.hostname
+  // Block ALL IPv6 literals consistently (including IPv4-mapped [::ffff:...])
   if (host.startsWith('[') && host.endsWith(']')) {
-    const inner = host.slice(1, -1).toLowerCase();
-    // Loopback ::1, unspecified ::
-    if (inner === '::1' || inner === '::' || inner === '0:0:0:0:0:0:0:1' || inner === '0:0:0:0:0:0:0:0') {
-      return true;
-    }
-    // Unique local fc00::/7 (fc.. or fd..), link-local fe80::/10 (fe8..feb), multicast ff..
-    if (/^(fc|fd|fe[89ab]|ff)/i.test(inner)) {
-      return true;
-    }
-    // IPv4-mapped IPv6 (dotted or normalized hex form like ::ffff:7f00:1)
-    if (inner.startsWith('::ffff:')) {
-      const tail = inner.slice('::ffff:'.length);
-      const dotted = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(tail);
-      if (dotted) {
-        return isBlockedIpv4Tuple(
-          Number(dotted[1]),
-          Number(dotted[2]),
-          Number(dotted[3]),
-          Number(dotted[4])
-        );
-      }
-      const hexPair = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
-      if (hexPair) {
-        const hi = Number.parseInt(hexPair[1], 16);
-        const lo = Number.parseInt(hexPair[2], 16);
-        return isBlockedIpv4Tuple((hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff);
-      }
-      return true;
-    }
-    // Any other IPv6 literal is blocked unless explicitly allowlisted
     return true;
   }
 
@@ -299,11 +292,13 @@ function isBlockedHost(rawHost: string): boolean {
 }
 
 /**
- * Validate outbound URL against HTTPS-only, credential-free, SSRF-safe, and optional host-allowlist policy.
+ * Validate outbound URL against HTTPS-only, default-port, credential-free, SSRF-safe,
+ * optional query/hash prohibition, and optional host-allowlist policy.
  */
 export function validateOutboundUrl(
   rawUrl: string,
-  allowedHosts?: readonly string[]
+  allowedHosts?: readonly string[],
+  options?: UrlValidationOptions
 ): UrlValidationResult {
   if (typeof rawUrl !== 'string' || rawUrl.length === 0 || rawUrl.length > 2048) {
     return { ok: false, reason: 'URL must be a non-empty string up to 2048 characters' };
@@ -320,8 +315,16 @@ export function validateOutboundUrl(
     return { ok: false, reason: `Disallowed URL protocol: ${parsed.protocol}` };
   }
 
+  if (parsed.port !== '' && parsed.port !== '443') {
+    return { ok: false, reason: `Disallowed non-default HTTPS port: ${parsed.port}` };
+  }
+
   if (parsed.username !== '' || parsed.password !== '') {
     return { ok: false, reason: 'URL must not contain embedded credentials' };
+  }
+
+  if (options?.disallowQueryOrHash && (parsed.search !== '' || parsed.hash !== '')) {
+    return { ok: false, reason: 'Base URL must not contain query parameters or fragments' };
   }
 
   if (isBlockedHost(parsed.hostname)) {
@@ -329,8 +332,10 @@ export function validateOutboundUrl(
   }
 
   if (allowedHosts && allowedHosts.length > 0) {
-    const normalizedHost = parsed.hostname.toLowerCase().replace(/\.$/, '');
-    const normalizedAllowed = allowedHosts.map((h) => h.toLowerCase().replace(/\.$/, ''));
+    const normalizedHost = parsed.hostname.toLowerCase();
+    const normalizedAllowed = allowedHosts
+      .map((h) => h.trim().toLowerCase())
+      .filter((h) => h.length > 0 && !isBlockedHost(h));
     if (!normalizedAllowed.includes(normalizedHost)) {
       return { ok: false, reason: `Host not in allowlist: ${normalizedHost}` };
     }

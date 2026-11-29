@@ -47,7 +47,12 @@ export async function compareModels(
         'Input Price',
         models,
         (m) => `$${nonNegativeFinite(m.pricing.input, 0)}/1M`,
-        (m) => m.pricing.input,
+        (m) =>
+          typeof m.pricing.input === 'number' &&
+          Number.isFinite(m.pricing.input) &&
+          m.pricing.input >= 0
+            ? m.pricing.input
+            : undefined,
         'lowest'
       )
     );
@@ -56,7 +61,12 @@ export async function compareModels(
         'Output Price',
         models,
         (m) => `$${nonNegativeFinite(m.pricing.output, 0)}/1M`,
-        (m) => m.pricing.output,
+        (m) =>
+          typeof m.pricing.output === 'number' &&
+          Number.isFinite(m.pricing.output) &&
+          m.pricing.output >= 0
+            ? m.pricing.output
+            : undefined,
         'lowest'
       )
     );
@@ -114,7 +124,12 @@ export async function compareModels(
         'Tokens/sec',
         models,
         (m) => m.speed?.tokens_per_second ?? null,
-        (m) => m.speed?.tokens_per_second,
+        (m) =>
+          typeof m.speed?.tokens_per_second === 'number' &&
+          Number.isFinite(m.speed.tokens_per_second) &&
+          m.speed.tokens_per_second >= 0
+            ? m.speed.tokens_per_second
+            : undefined,
         'highest'
       )
     );
@@ -123,7 +138,12 @@ export async function compareModels(
         'Time to First Token',
         models,
         (m) => (m.speed?.ttft_ms !== undefined ? `${m.speed.ttft_ms}ms` : null),
-        (m) => m.speed?.ttft_ms,
+        (m) =>
+          typeof m.speed?.ttft_ms === 'number' &&
+          Number.isFinite(m.speed.ttft_ms) &&
+          m.speed.ttft_ms >= 0
+            ? m.speed.ttft_ms
+            : undefined,
         'lowest'
       )
     );

@@ -40,6 +40,10 @@ export class ArtificialAnalysisClient extends BaseClient {
 
   /**
    * Fetch all models from Artificial Analysis with strict payload validation.
+   *
+   * Rate-limit accounting: charges 1 unit for the initial request and 1 additional unit
+   * before each BaseClient retry attempt (`onRetryAttempt`) so retried HTTP requests
+   * never silently exceed the configured daily AA request budget.
    */
   async getModels(signal?: AbortSignal): Promise<AAModelResponse[]> {
     this.checkRateLimit();
@@ -48,7 +52,10 @@ export class ArtificialAnalysisClient extends BaseClient {
       const models = await this.fetchValidated(
         '/data/llms/models',
         validateAAModelsPayload,
-        { signal }
+        {
+          signal,
+          onRetryAttempt: () => this.checkRateLimit(),
+        }
       );
       logger.info('Fetched models from AA', { count: models.length });
       return models;

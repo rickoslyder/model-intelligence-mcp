@@ -1,6 +1,7 @@
 name = "model_intel_tables"
 version = "0.1.0"
 defaultTargets = ["ModelIntelTables"]
+moreLeanArgs = ["-DwarningAsError=true"]
 
 [[lean_lib]]
 name = "ModelIntelTables"

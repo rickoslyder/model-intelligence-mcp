@@ -11,14 +11,23 @@ function isIdentPart(ch) {
   return isIdentStart(ch) || (ch >= '0' && ch <= '9') || ch === '\'' || ch === '?' || ch === '!';
 }
 
+function isHexDigit(ch) {
+  return (
+    (ch >= '0' && ch <= '9') ||
+    (ch >= 'a' && ch <= 'f') ||
+    (ch >= 'A' && ch <= 'F')
+  );
+}
+
 /**
  * Tokenize Lean 4 source code while accurately stripping:
  *  - Line comments `-- ...`
  *  - Arbitrarily nested block comments `/- ... /- ... -/ ... -/`
  *  - Standard string literals `"..."` with escapes
- *  - Char literals `'a'`, `'"'`, `'\''`, `'\\'`
+ *  - Char literals `'a'`, `'"'`, `'\''`, `'\\'`, `'\xHH'`, `'\uHHHH'`
  *  - Raw string literals `r"..."`, `r#"..."#`, `r##"..."##`, ...
- *  - Interpolated strings `s!"...{code}..."` (scanning code inside `{...}` recursively)
+ *  - All Lean interpolated strings `<ident>!"...{code}..."` (`s!`, `m!`, `f!`, `println!`, etc.),
+ *    recursively scanning code inside `{...}` while ignoring outer literal text
  */
 export function scanLeanCodeTokens(source) {
   const tokens = [];
@@ -59,6 +68,9 @@ export function scanLeanCodeTokens(source) {
         line++;
         i++;
       } else if (ch === '\\') {
+        if (i + 1 < n && source[i + 1] === '\n') {
+          line++;
+        }
         i += 2;
       } else if (ch === '"') {
         i++;
@@ -76,6 +88,9 @@ export function scanLeanCodeTokens(source) {
         line++;
         i++;
       } else if (ch === '\\') {
+        if (i + 1 < n && source[i + 1] === '\n') {
+          line++;
+        }
         i += 2;
       } else if (ch === '"') {
         i++;
@@ -128,17 +143,46 @@ export function scanLeanCodeTokens(source) {
 
   function trySkipCharLiteral() {
     if (source[i] !== '\'') return false;
-    if (i + 2 < n && source[i + 1] !== '\\' && source[i + 1] !== '\n' && source[i + 2] === '\'') {
+    // Unescaped single-character literal: `'a'`, `'"'`, etc. (not `''` or `'\\'`)
+    if (
+      i + 2 < n &&
+      source[i + 1] !== '\\' &&
+      source[i + 1] !== '\'' &&
+      source[i + 1] !== '\n' &&
+      source[i + 2] === '\''
+    ) {
       i += 3;
       return true;
     }
+    // Escaped character literal: `'\''`, `'\\'`, `'\"'`, `'\n'`, `'\xHH'`, `'\uHHHH'`
     if (i + 1 < n && source[i + 1] === '\\') {
-      let j = i + 2;
-      while (j < n && source[j] !== '\'' && source[j] !== '\n' && j - i <= 12) {
-        j++;
+      // Hex escape: `\xHH`
+      if (
+        i + 5 < n &&
+        source[i + 2] === 'x' &&
+        isHexDigit(source[i + 3]) &&
+        isHexDigit(source[i + 4]) &&
+        source[i + 5] === '\''
+      ) {
+        i += 6;
+        return true;
       }
-      if (j < n && source[j] === '\'') {
-        i = j + 1;
+      // Unicode escape: `\uHHHH`
+      if (
+        i + 7 < n &&
+        source[i + 2] === 'u' &&
+        isHexDigit(source[i + 3]) &&
+        isHexDigit(source[i + 4]) &&
+        isHexDigit(source[i + 5]) &&
+        isHexDigit(source[i + 6]) &&
+        source[i + 7] === '\''
+      ) {
+        i += 8;
+        return true;
+      }
+      // Single-char escape (unconditionally skips escaped char at i+2, e.g. '\'' or '\\')
+      if (i + 3 < n && source[i + 2] !== '\n' && source[i + 3] === '\'') {
+        i += 4;
         return true;
       }
     }
@@ -180,17 +224,6 @@ export function scanLeanCodeTokens(source) {
       }
     }
 
-    if (
-      (ch === 's' || ch === 'm') &&
-      source[i + 1] === '!' &&
-      source[i + 2] === '"' &&
-      (i === 0 || !isIdentPart(source[i - 1]))
-    ) {
-      i += 3;
-      skipInterpolatedStringBody();
-      continue;
-    }
-
     if (trySkipRawString()) {
       continue;
     }
@@ -209,7 +242,14 @@ export function scanLeanCodeTokens(source) {
       const tokLine = line;
       i++;
       while (i < n && isIdentPart(source[i])) i++;
-      tokens.push({ text: source.slice(start, i), line: tokLine });
+      const ident = source.slice(start, i);
+      tokens.push({ text: ident, line: tokLine });
+
+      // General Lean 4 interpolated string macro: `<ident>!"..."` (s!, m!, f!, println!, etc.)
+      if (ident.endsWith('!') && i < n && source[i] === '"') {
+        i++; // consume opening '"'
+        skipInterpolatedStringBody();
+      }
       continue;
     }
 

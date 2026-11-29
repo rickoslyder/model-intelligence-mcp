@@ -49,6 +49,40 @@ private def filePathToModuleName (root : System.FilePath) (file : System.FilePat
   let parts := withoutExt.splitOn "/"
   parts.foldl (fun acc seg => Name.str acc seg) Name.anonymous
 
+private partial def auditSyntaxTree (file : System.FilePath) (stx : Syntax) (acc : Array String) : Array String :=
+  let k := stx.getKind.toString
+  let acc :=
+    if k == "Lean.Parser.Command.example" then
+      acc.push s!"Anonymous example declaration forbidden in {file} (use named theorem for axiom audit)"
+    else if k == "Lean.Parser.Term.sorry" || k == "Lean.Parser.Tactic.tacticSorry" || k == "Lean.Parser.Tactic.tacticAdmit" then
+      acc.push s!"Forbidden sorry/admit syntax ({k}) in {file}"
+    else if k == "Lean.Parser.Command.axiom" then
+      acc.push s!"Forbidden axiom syntax in {file}"
+    else if k == "Lean.Parser.Tactic.nativeDecide" then
+      acc.push s!"Forbidden native_decide syntax in {file}"
+    else
+      acc
+  stx.getArgs.foldl (fun a child => auditSyntaxTree file child a) acc
+
+private def auditLeanSourceFile (env : Environment) (file : System.FilePath) : IO (Array String) := do
+  let contents ← IO.FS.readFile file
+  let inputCtx := Parser.mkInputContext contents file.toString
+  let (_, parserState, messages) ← Parser.parseHeader inputCtx
+  let mut pState := parserState
+  let mut msgs := messages
+  let mut violations : Array String := #[]
+  let pmctx : Parser.ParserModuleContext := { env := env, options := {} }
+  while true do
+    let (cmdStx, nextState, nextMsgs) := Parser.parseCommand inputCtx pmctx pState msgs
+    pState := nextState
+    msgs := nextMsgs
+    violations := auditSyntaxTree file cmdStx violations
+    if Parser.isTerminalCommand cmdStx then
+      break
+  if msgs.hasErrors then
+    violations := violations.push s!"Lean syntax error while auditing {file}"
+  return violations
+
 private def runAxiomAudit : Lean.Elab.Command.CommandElabM Unit := do
   let env ← getEnv
   let root : System.FilePath := "."
@@ -68,6 +102,11 @@ private def runAxiomAudit : Lean.Elab.Command.CommandElabM Unit := do
   let mut userTheoremCount : Nat := 0
   let mut defCount : Nat := 0
   let mut violations : Array String := #[]
+
+  -- AST-level source audit catches anonymous `example` declarations that do not enter moduleData.constNames
+  for file in leanFiles do
+    let fileViolations ← auditLeanSourceFile env file
+    violations := violations ++ fileViolations
 
   for modName in expectedModules do
     let some modIdx := env.getModuleIdx? modName

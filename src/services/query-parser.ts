@@ -4,6 +4,7 @@ import type {
   CapabilityKey,
   SortField,
 } from '../types/tool-schemas.js';
+import { RANKING_SORT_POLICY_TABLE } from '../core/ranking-policy.js';
 import { TOOL_POLICY_TABLE } from '../core/tool-policy.js';
 
 interface PricePattern {
@@ -91,7 +92,7 @@ export class QueryParser {
       filters: {},
       specificModels: [],
       sortBy: 'intelligence',
-      sortOrder: 'desc',
+      sortOrder: RANKING_SORT_POLICY_TABLE.intelligence.defaultOrder,
       rawQuery: query,
     };
 
@@ -193,23 +194,23 @@ export class QueryParser {
   }
 
   private extractSortPreference(query: string): { sortBy: SortField; sortOrder: 'asc' | 'desc' } {
+    let sortBy: SortField = 'intelligence';
     if (/\b(?:cheapest|lowest\s{0,4}(?:cost|price)|affordable)\b/i.test(query)) {
-      return { sortBy: 'price', sortOrder: 'asc' };
-    }
-    if (/\b(?:fastest|quickest|lowest\s{0,4}latency|speed)\b/i.test(query)) {
-      return { sortBy: 'speed', sortOrder: 'desc' };
-    }
-    if (/\b(?:longest|most|large)\s{0,4}context\b/i.test(query)) {
-      return { sortBy: 'context', sortOrder: 'desc' };
-    }
-    if (/\b(?:coding|code|programming|developer|engineer)\b/i.test(query)) {
-      return { sortBy: 'coding', sortOrder: 'desc' };
-    }
-    if (/\b(?:math|mathematical|reasoning|logic)\b/i.test(query)) {
-      return { sortBy: 'math', sortOrder: 'desc' };
+      sortBy = 'price';
+    } else if (/\b(?:fastest|quickest|lowest\s{0,4}latency|speed)\b/i.test(query)) {
+      sortBy = 'speed';
+    } else if (/\b(?:longest|most|large)\s{0,4}context\b/i.test(query)) {
+      sortBy = 'context';
+    } else if (/\b(?:coding|code|programming|developer|engineer)\b/i.test(query)) {
+      sortBy = 'coding';
+    } else if (/\b(?:math|mathematical|reasoning|logic)\b/i.test(query)) {
+      sortBy = 'math';
     }
 
-    return { sortBy: 'intelligence', sortOrder: 'desc' };
+    return {
+      sortBy,
+      sortOrder: RANKING_SORT_POLICY_TABLE[sortBy].defaultOrder,
+    };
   }
 
   /**

@@ -108,6 +108,7 @@ export async function createServer(): Promise<Server> {
       maxRequests: config.rateLimit.maxRequests,
       windowMs: config.rateLimit.windowMs,
       warningThreshold: config.rateLimit.warningThreshold,
+      initialUsedCount: cache.getMetadata().aa_requests_today,
     },
   });
 
@@ -142,9 +143,11 @@ export async function createServer(): Promise<Server> {
     }
   );
 
-  // Ensure cache timers are cleared and snapshot flushed on server close
+  // Ensure startup prefetch is aborted, cache timers cleared, and snapshot flushed on server close
+  const startupPrefetchAbort = new AbortController();
   const originalClose = server.close.bind(server);
   server.close = async () => {
+    startupPrefetchAbort.abort();
     cache.shutdown();
     await originalClose();
   };
@@ -165,11 +168,15 @@ export async function createServer(): Promise<Server> {
 
   if (config.prefetchOnStartup) {
     logger.info('Prefetching model data...');
-    modelService.getAllModels().then(
+    modelService.getAllModels(false, startupPrefetchAbort.signal).then(
       (models) => {
         logger.info('Prefetch complete', { modelCount: models.length });
       },
       (error) => {
+        if (startupPrefetchAbort.signal.aborted) {
+          logger.debug('Startup prefetch aborted during server close');
+          return;
+        }
         logger.warn('Prefetch failed, will fetch on first request', {
           error: getErrorMessage(error),
         });

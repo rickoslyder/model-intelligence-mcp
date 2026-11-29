@@ -5,6 +5,7 @@ export interface RateLimiterConfig {
   maxRequests: number;
   windowMs: number;
   warningThreshold?: number;
+  initialUsedCount?: number;
   now?: () => number;
 }
 
@@ -30,6 +31,19 @@ export class RateLimiter {
     this.warningThreshold =
       config.warningThreshold ?? Math.floor(this.maxRequests * 0.9);
     this.now = config.now ?? (() => Date.now());
+
+    // Hydrate persisted daily usage count if provided so restarts respect daily quota
+    if (
+      typeof config.initialUsedCount === 'number' &&
+      Number.isFinite(config.initialUsedCount) &&
+      config.initialUsedCount > 0
+    ) {
+      const hydrated = Math.min(this.maxRequests, Math.floor(config.initialUsedCount));
+      const ts = this.now();
+      for (let i = 0; i < hydrated; i++) {
+        this.requests.push(ts);
+      }
+    }
   }
 
   /**

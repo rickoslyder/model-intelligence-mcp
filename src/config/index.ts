@@ -1,5 +1,10 @@
 import { DEFAULTS } from './defaults.js';
-import { HTTP_LIMITS, validateOutboundUrl } from '../core/http-policy.js';
+import {
+  DEFAULT_ALLOWED_HOSTS,
+  HTTP_LIMITS,
+  isBlockedHost,
+  validateOutboundUrl,
+} from '../core/http-policy.js';
 import { registerSecret } from '../core/redact.js';
 import { ConfigurationError } from '../utils/errors.js';
 
@@ -52,12 +57,42 @@ function parseBoolEnv(key: string, defaultValue: boolean): boolean {
   return value.toLowerCase() !== 'false';
 }
 
+function parseCustomAllowedHosts(): readonly string[] | null {
+  const raw = process.env.ALLOWED_API_HOSTS?.trim();
+  if (!raw) {
+    return null;
+  }
+  const hosts = raw
+    .split(',')
+    .map((h) => h.trim().toLowerCase())
+    .filter((h) => h.length > 0);
+  if (hosts.length === 0) {
+    return null;
+  }
+  for (const host of hosts) {
+    if (host.includes('*') || isBlockedHost(host)) {
+      throw new ConfigurationError(`Invalid ALLOWED_API_HOSTS entry: ${host}`);
+    }
+  }
+  return hosts;
+}
+
 function resolveValidatedBaseUrl(
   envKey: string,
-  defaultUrl: string
+  defaultUrl: string,
+  defaultAllowedHosts: readonly string[],
+  customAllowedHosts: readonly string[] | null,
+  allowCustomHosts: boolean
 ): { baseUrl: string; allowedHosts: readonly string[] } {
   const raw = (process.env[envKey] ?? '').trim() || defaultUrl;
-  const check = validateOutboundUrl(raw);
+  const effectiveAllowlist =
+    customAllowedHosts !== null
+      ? Array.from(new Set([...defaultAllowedHosts, ...customAllowedHosts]))
+      : allowCustomHosts
+        ? undefined
+        : defaultAllowedHosts;
+
+  const check = validateOutboundUrl(raw, effectiveAllowlist, { disallowQueryOrHash: true });
   if (!check.ok || !check.url) {
     throw new ConfigurationError(
       `Invalid ${envKey}: ${check.reason ?? 'disallowed outbound URL'}`
@@ -87,8 +122,24 @@ export function loadConfig(): Config {
     registerSecret(orApiKey);
   }
 
-  const aaEndpoint = resolveValidatedBaseUrl('AA_BASE_URL', DEFAULTS.apis.artificialAnalysis);
-  const orEndpoint = resolveValidatedBaseUrl('OR_BASE_URL', DEFAULTS.apis.openRouter);
+  const customAllowedHosts = parseCustomAllowedHosts();
+  const allowCustomHosts =
+    (process.env.ALLOW_CUSTOM_API_HOSTS ?? '').trim().toLowerCase() === 'true';
+
+  const aaEndpoint = resolveValidatedBaseUrl(
+    'AA_BASE_URL',
+    DEFAULTS.apis.artificialAnalysis,
+    DEFAULT_ALLOWED_HOSTS.artificialAnalysis,
+    customAllowedHosts,
+    allowCustomHosts
+  );
+  const orEndpoint = resolveValidatedBaseUrl(
+    'OR_BASE_URL',
+    DEFAULTS.apis.openRouter,
+    DEFAULT_ALLOWED_HOSTS.openRouter,
+    customAllowedHosts,
+    allowCustomHosts
+  );
 
   const persistPathRaw = process.env.CACHE_PERSIST_PATH?.trim() || undefined;
   if (persistPathRaw && persistPathRaw.includes('\0')) {

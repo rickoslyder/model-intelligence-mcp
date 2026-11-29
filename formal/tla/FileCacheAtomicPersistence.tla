@@ -142,6 +142,13 @@ ReaderLoad ==
             /\ UNCHANGED <<diskFile, quarantinedCount>>
   /\ UNCHANGED <<diskGen, tempFiles, tempGen, writerState, nextGen>>
 
+\* Explicit delete() / deleteKey() safely unlinks a committed or corrupt file while racing concurrent save() writes.
+DeleteFile ==
+  /\ diskFile \in {"valid_v1", "valid_v2", "corrupt"}
+  /\ diskFile' = "missing"
+  /\ diskGen' = 0
+  /\ UNCHANGED <<tempFiles, tempGen, writerState, readerObserved, quarantinedCount, nextGen>>
+
 \* Reader finishes consuming observed result.
 ReaderClear ==
   /\ readerObserved # "none"
@@ -155,6 +162,7 @@ Next ==
   \/ \E w \in Writers : WriterFail(w)
   \/ \E w \in Writers : WriterRecover(w)
   \/ DiskExternalCorrupt
+  \/ DeleteFile
   \/ ReaderLoad
   \/ ReaderClear
 

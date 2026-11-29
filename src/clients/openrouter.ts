@@ -9,17 +9,25 @@ export interface ORClientConfig extends Omit<BaseClientConfig, 'headers'> {
   apiKey?: string; // Optional - /models endpoint is public
 }
 
+interface ORInFlightRecord {
+  readonly id: symbol;
+  readonly promise: Promise<ORModelResponse[]>;
+  readonly epoch: number;
+  readonly abortController: AbortController;
+  activeWaiters: number;
+  settled: boolean;
+}
+
 /**
  * Client for OpenRouter API.
  * Fallback data source with broader model coverage, single-flight coalescing,
- * epoch-guarded internal caching, and strict payload validation.
+ * per-caller abort isolation, epoch-guarded internal caching, and strict payload validation.
  */
 export class OpenRouterClient extends BaseClient {
   private modelsCache: ORModelResponse[] | null = null;
   private lastFetch = 0;
   private cacheEpoch = 0;
-  private inFlight: { readonly id: symbol; readonly promise: Promise<ORModelResponse[]> } | null =
-    null;
+  private inFlight: ORInFlightRecord | null = null;
   private readonly cacheValidityMs = 60 * 60 * 1000; // 1 hour
   private readonly clock: () => number;
 
@@ -45,9 +53,14 @@ export class OpenRouterClient extends BaseClient {
   }
 
   /**
-   * Fetch all available models with single-flight coalescing and stale fallback.
+   * Fetch all available models with single-flight coalescing, epoch checking,
+   * caller-abort isolation, and stale fallback.
    */
   async getModels(forceRefresh = false, signal?: AbortSignal): Promise<ORModelResponse[]> {
+    if (signal?.aborted) {
+      throw new APIError('Request aborted by caller', undefined, 'openrouter', false);
+    }
+
     const cacheAge = this.clock() - this.lastFetch;
     const cacheValid = cacheAge < this.cacheValidityMs;
 
@@ -56,39 +69,64 @@ export class OpenRouterClient extends BaseClient {
       return this.modelsCache;
     }
 
-    if (this.inFlight) {
-      return this.inFlight.promise;
+    if (this.inFlight && this.inFlight.epoch === this.cacheEpoch) {
+      return this.attachCallerToFlight(this.inFlight, signal);
     }
 
     const startEpoch = this.cacheEpoch;
     const flightId = Symbol('or_inflight');
-    const requestPromise = (async (): Promise<ORModelResponse[]> => {
+    const abortController = new AbortController();
+
+    let resolveFlight!: (value: ORModelResponse[]) => void;
+    let rejectFlight!: (reason?: unknown) => void;
+    const flightPromise = new Promise<ORModelResponse[]>((resolve, reject) => {
+      resolveFlight = resolve;
+      rejectFlight = reject;
+    });
+    flightPromise.catch(() => undefined);
+
+    const flightRecord: ORInFlightRecord = {
+      id: flightId,
+      promise: flightPromise,
+      epoch: startEpoch,
+      abortController,
+      activeWaiters: 0,
+      settled: false,
+    };
+
+    // Register BEFORE invoking fetchValidated so sync throws can never poison inFlight
+    this.inFlight = flightRecord;
+    const callerPromise = this.attachCallerToFlight(flightRecord, signal);
+
+    void (async () => {
       try {
-        const models = await this.fetchValidated('/models', validateORModelsPayload, { signal });
-        if (this.cacheEpoch === startEpoch) {
+        const models = await this.fetchValidated('/models', validateORModelsPayload, {
+          signal: abortController.signal,
+        });
+        if (!abortController.signal.aborted && this.cacheEpoch === startEpoch) {
           this.modelsCache = models;
           this.lastFetch = this.clock();
         }
         logger.info('Fetched models from OpenRouter', { count: models.length });
-        return models;
+        resolveFlight(models);
       } catch (error) {
         this.handleError(error, 'getModels');
 
-        if (this.cacheEpoch === startEpoch && this.modelsCache) {
+        if (!abortController.signal.aborted && this.cacheEpoch === startEpoch && this.modelsCache) {
           logger.warn('Returning stale OpenRouter cache due to error');
-          return this.modelsCache;
+          resolveFlight(this.modelsCache);
+        } else {
+          rejectFlight(error);
         }
-
-        throw error;
       } finally {
+        flightRecord.settled = true;
         if (this.inFlight?.id === flightId) {
           this.inFlight = null;
         }
       }
     })();
 
-    this.inFlight = { id: flightId, promise: requestPromise };
-    return requestPromise;
+    return callerPromise;
   }
 
   /**
@@ -132,12 +170,71 @@ export class OpenRouterClient extends BaseClient {
   }
 
   /**
-   * Clear internal cache and bump epoch to prevent stale in-flight writeback.
+   * Clear internal cache, bump epoch, and detach any superseded in-flight fetch so
+   * post-invalidation callers start a fresh request rather than joining a stale one.
    */
   clearCache(): void {
     this.cacheEpoch++;
     this.modelsCache = null;
     this.lastFetch = 0;
+    this.inFlight = null;
+  }
+
+  private attachCallerToFlight(
+    flight: ORInFlightRecord,
+    signal?: AbortSignal
+  ): Promise<ORModelResponse[]> {
+    if (signal?.aborted) {
+      return Promise.reject(
+        new APIError('Request aborted by caller', undefined, 'openrouter', false)
+      );
+    }
+
+    flight.activeWaiters++;
+    let released = false;
+    const releaseWaiter = (abortedByCaller: boolean) => {
+      if (released) {
+        return;
+      }
+      released = true;
+      flight.activeWaiters = Math.max(0, flight.activeWaiters - 1);
+      if (abortedByCaller && flight.activeWaiters === 0 && !flight.settled) {
+        flight.abortController.abort();
+      }
+    };
+
+    if (!signal) {
+      return flight.promise.finally(() => {
+        releaseWaiter(false);
+      });
+    }
+
+    return new Promise<ORModelResponse[]>((resolve, reject) => {
+      const onAbort = () => {
+        releaseWaiter(true);
+        reject(new APIError('Request aborted by caller', undefined, 'openrouter', false));
+      };
+
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+
+      signal.addEventListener('abort', onAbort, { once: true });
+
+      flight.promise.then(
+        (value) => {
+          signal.removeEventListener('abort', onAbort);
+          releaseWaiter(false);
+          resolve(value);
+        },
+        (error) => {
+          signal.removeEventListener('abort', onAbort);
+          releaseWaiter(false);
+          reject(error);
+        }
+      );
+    });
   }
 
   private handleError(error: unknown, operation: string): void {

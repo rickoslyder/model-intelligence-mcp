@@ -4,8 +4,10 @@ import { RankingEngine } from '../../src/services/ranking-engine.js';
 import { ModelService } from '../../src/services/model-service.js';
 import { CacheManager } from '../../src/cache/cache-manager.js';
 import { dispatchToolCall } from '../../src/server.js';
-import { SORT_FIELDS } from '../../src/core/ranking-policy.js';
-import type { UnifiedModel } from '../../src/types/unified-model.js';
+import { compareModels } from '../../src/tools/compare-models.js';
+import { RANKING_SORT_POLICY_TABLE, SORT_FIELDS } from '../../src/core/ranking-policy.js';
+import { MCP_TOOL_DEFINITIONS, TOOL_POLICY_TABLE } from '../../src/core/tool-policy.js';
+import type { ToolContext, UnifiedModel } from '../../src/types/index.js';
 import type { ArtificialAnalysisClient } from '../../src/clients/artificial-analysis.js';
 import type { OpenRouterClient } from '../../src/clients/openrouter.js';
 import { createMockAAClient, createMockORClient } from '../fixtures/index.js';
@@ -274,6 +276,95 @@ describe('QueryParser Fuzzing, Ranking Determinism & Hostile MCP Input Chaos', (
       expect(text).not.toContain('aa_leak_12345678');
       const body = JSON.parse(text) as { error: { type: string } };
       expect(body.error.type).toBe('internal_error');
+    });
+
+    it('[Finding 13 & 16] wires readOnlyHint annotations, QueryParser defaultOrder, and ToolContext re-export', () => {
+      const ctx: ToolContext = { modelService, cache };
+      expect(ctx.modelService).toBe(modelService);
+
+      for (const toolDef of MCP_TOOL_DEFINITIONS) {
+        const policy = TOOL_POLICY_TABLE[toolDef.name];
+        expect(toolDef.annotations.readOnlyHint).toBe(policy.readOnly);
+        expect(toolDef.annotations.readOnlyHint).toBe(true);
+      }
+
+      const parser = new QueryParser();
+      expect(parser.parse('cheapest model').sortOrder).toBe(
+        RANKING_SORT_POLICY_TABLE.price.defaultOrder
+      );
+      expect(parser.parse('fastest model').sortOrder).toBe(
+        RANKING_SORT_POLICY_TABLE.speed.defaultOrder
+      );
+      expect(parser.parse('best coding model').sortOrder).toBe(
+        RANKING_SORT_POLICY_TABLE.coding.defaultOrder
+      );
+    });
+
+    it('[Finding 15] rejects multi-megabyte whitespace-padded strings before trimming and prevents negative prices from winning compare_models', async () => {
+      const t0 = Date.now();
+      const hugePadded = ' '.repeat(2_000_000) + 'best coding model';
+      const paddedRes = await dispatchToolCall(
+        'consult_model_database',
+        { query: hugePadded },
+        { modelService, cache }
+      );
+      expect(Date.now() - t0).toBeLessThan(100);
+      expect(paddedRes.isError).toBe(true);
+      const parsed = JSON.parse(paddedRes.content[0].text) as { error: { type: string } };
+      expect(parsed.error.type).toBe('validation_error');
+
+      // Negative price model must NOT beat legitimate $0/1M model in compare_models
+      const negPriceModel: UnifiedModel = {
+        id: 'aaa/negative-price',
+        slug: 'negative-price',
+        display_name: 'Negative Price',
+        provider: 'aaa',
+        provider_display_name: 'AAA',
+        pricing: { input: -5, output: -5, currency: 'USD' },
+        context_window: 128000,
+        max_output_tokens: 4096,
+        capabilities: {
+          vision: false,
+          function_calling: false,
+          json_mode: false,
+          streaming: true,
+          system_prompts: true,
+          logprobs: false,
+          audio_input: false,
+          audio_output: false,
+          image_output: false,
+        },
+        is_deprecated: false,
+        sources: { artificial_analysis: false, openrouter: true },
+        last_updated: '2026-01-01T00:00:00.000Z',
+      };
+      const freeModel: UnifiedModel = {
+        ...negPriceModel,
+        id: 'zzz/legit-free',
+        slug: 'legit-free',
+        display_name: 'Legit Free',
+        provider: 'zzz',
+        provider_display_name: 'ZZZ',
+        pricing: { input: 0, output: 0, currency: 'USD' },
+      };
+
+      const customCache = new CacheManager({ defaultTTL: 60_000 });
+      customCache.set('all_models', [negPriceModel, freeModel], 60_000, 'merged');
+      const customService = new ModelService({
+        aaClient: createMockAAClient() as unknown as ArtificialAnalysisClient,
+        orClient: createMockORClient() as unknown as OpenRouterClient,
+        cache: customCache,
+      });
+
+      const cmp = await compareModels(
+        { model_ids: ['aaa/negative-price', 'zzz/legit-free'], aspects: ['pricing'] },
+        { modelService: customService, cache: customCache }
+      );
+      const inputRow = cmp.comparison_table.find((r) => r.aspect === 'Input Price');
+      const outputRow = cmp.comparison_table.find((r) => r.aspect === 'Output Price');
+      expect(inputRow?.winner).toBe('zzz/legit-free');
+      expect(outputRow?.winner).toBe('zzz/legit-free');
+      customCache.shutdown();
     });
   });
 });
