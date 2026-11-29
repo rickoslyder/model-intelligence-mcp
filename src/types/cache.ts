@@ -27,6 +27,11 @@ export interface CacheMetadata {
 export interface CacheConfig {
   defaultTTL: number;                  // milliseconds
   persistPath?: string;                // Optional file path for persistence
+  maxEntries?: number;                 // Upper bound for LRU memory store
+  staleGraceMs?: number;               // Retention window for stale-on-error fallback
+  maxFileSizeBytes?: number;           // Maximum persisted cache file size on disk
+  persistIntervalMs?: number;          // Periodic disk flush interval
+  now?: () => number;                  // Injectable clock for deterministic tests
 }
 
 /**

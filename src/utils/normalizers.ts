@@ -1,40 +1,69 @@
 import type { UnifiedModel, ModelCapabilities } from '../types/unified-model.js';
 import type { AAModelResponse, ORModelResponse } from '../types/api-responses.js';
+import { nonNegativeFinite } from '../core/ranking-policy.js';
 import { idMapper } from './id-mapper.js';
 
+const PROVIDER_DISPLAY_NAMES = new Map<string, string>([
+  ['openai', 'OpenAI'],
+  ['anthropic', 'Anthropic'],
+  ['google', 'Google'],
+  ['meta-llama', 'Meta'],
+  ['mistralai', 'Mistral AI'],
+  ['deepseek', 'DeepSeek'],
+  ['cohere', 'Cohere'],
+  ['ai21', 'AI21 Labs'],
+  ['perplexity', 'Perplexity'],
+]);
+
+function optionalFiniteMetric(value: number | null | undefined): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value;
+  }
+  return undefined;
+}
+
+function optionalPositiveFinite(value: number | null | undefined): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return value;
+  }
+  return undefined;
+}
+
 /**
- * Convert Artificial Analysis model to unified format
+ * Convert Artificial Analysis model to unified format with strict finite numeric sanitization.
  */
 export function normalizeAAModel(aa: AAModelResponse): UnifiedModel {
-  // Use slug for ID mapping (e.g., "gpt-5" -> "openai/gpt-5")
   const canonicalId = idMapper.aaToOR(aa.slug) || `${aa.model_creator.slug}/${aa.slug}`;
 
-  // Extract benchmark values (may be null)
-  const intelligenceIndex = aa.evaluations.artificial_analysis_intelligence_index;
-  const codingIndex = aa.evaluations.artificial_analysis_coding_index;
-  const mathIndex = aa.evaluations.artificial_analysis_math_index;
+  const intelligenceIndex = optionalFiniteMetric(
+    aa.evaluations.artificial_analysis_intelligence_index
+  );
+  const codingIndex = optionalFiniteMetric(aa.evaluations.artificial_analysis_coding_index);
+  const mathIndex = optionalFiniteMetric(aa.evaluations.artificial_analysis_math_index);
 
-  const hasBenchmarks = intelligenceIndex != null || codingIndex != null || mathIndex != null;
+  const hasBenchmarks =
+    intelligenceIndex !== undefined || codingIndex !== undefined || mathIndex !== undefined;
+
+  const tps = optionalPositiveFinite(aa.median_output_tokens_per_second);
+  const ttftSec = optionalPositiveFinite(aa.median_time_to_first_token_seconds);
 
   return {
     id: canonicalId,
-    aa_id: aa.slug,  // Use slug as the AA identifier
+    aa_id: aa.slug,
     slug: aa.slug,
     display_name: aa.name,
     provider: aa.model_creator.slug,
     provider_display_name: aa.model_creator.name,
 
     pricing: {
-      input: aa.pricing.price_1m_input_tokens,
-      output: aa.pricing.price_1m_output_tokens,
+      input: nonNegativeFinite(aa.pricing.price_1m_input_tokens, 0),
+      output: nonNegativeFinite(aa.pricing.price_1m_output_tokens, 0),
       currency: 'USD',
     },
 
-    // AA doesn't provide context_window - will be filled from OR merge
     context_window: 0,
     max_output_tokens: 0,
 
-    // AA doesn't provide capabilities - will be filled from OR merge
     capabilities: {
       vision: false,
       function_calling: false,
@@ -49,20 +78,19 @@ export function normalizeAAModel(aa: AAModelResponse): UnifiedModel {
 
     benchmarks: hasBenchmarks
       ? {
-          intelligence_index: intelligenceIndex ?? undefined,
-          coding_index: codingIndex ?? undefined,
-          math_index: mathIndex ?? undefined,
+          intelligence_index: intelligenceIndex,
+          coding_index: codingIndex,
+          math_index: mathIndex,
         }
       : undefined,
 
-    speed: aa.median_output_tokens_per_second
-      ? {
-          tokens_per_second: aa.median_output_tokens_per_second,
-          ttft_ms: aa.median_time_to_first_token_seconds
-            ? aa.median_time_to_first_token_seconds * 1000  // Convert seconds to ms
-            : undefined,
-        }
-      : undefined,
+    speed:
+      tps !== undefined
+        ? {
+            tokens_per_second: tps,
+            ttft_ms: ttftSec !== undefined ? Math.round(ttftSec * 1000 * 100) / 100 : undefined,
+          }
+        : undefined,
 
     release_date: aa.release_date,
     is_deprecated: false,
@@ -73,34 +101,36 @@ export function normalizeAAModel(aa: AAModelResponse): UnifiedModel {
 }
 
 /**
- * Convert OpenRouter model to unified format
+ * Convert OpenRouter model to unified format with strict finite numeric sanitization.
  */
 export function normalizeORModel(or: ORModelResponse): UnifiedModel {
   const modality = or.architecture?.modality || 'text->text';
   const capabilities = inferCapabilitiesFromModality(modality, or);
+  const provider = or.id.includes('/') ? or.id.split('/')[0] : idMapper.extractProvider(or.id);
+  const contextWindow = nonNegativeFinite(or.context_length, 0);
+  const topMaxOut = optionalPositiveFinite(or.top_provider?.max_completion_tokens);
 
   return {
     id: or.id,
     slug: slugify(or.name),
     display_name: or.name,
-    provider: or.id.split('/')[0],
-    provider_display_name: capitalizeProvider(or.id.split('/')[0]),
+    provider,
+    provider_display_name: capitalizeProvider(provider),
     description: or.description,
 
     pricing: {
       input: parseORPrice(or.pricing.prompt),
       output: parseORPrice(or.pricing.completion),
-      image: or.pricing.image ? parseORPrice(or.pricing.image) : undefined,
-      request: or.pricing.request ? parseORPrice(or.pricing.request) : undefined,
+      image: or.pricing.image !== undefined ? parseORPrice(or.pricing.image) : undefined,
+      request: or.pricing.request !== undefined ? parseORPrice(or.pricing.request) : undefined,
       currency: 'USD',
     },
 
-    context_window: or.context_length,
-    max_output_tokens: or.top_provider?.max_completion_tokens || inferMaxOutput(or.context_length),
+    context_window: contextWindow,
+    max_output_tokens: topMaxOut ?? inferMaxOutput(contextWindow),
 
     capabilities,
 
-    // No benchmarks from OpenRouter
     benchmarks: undefined,
     speed: undefined,
 
@@ -111,19 +141,20 @@ export function normalizeORModel(or: ORModelResponse): UnifiedModel {
 }
 
 /**
- * Merge AA and OR data, preferring AA for benchmarks/speed, OR for capabilities/context
+ * Merge AA and OR data, preferring AA for benchmarks/speed, OR for capabilities/context.
  */
 export function mergeModelData(
   aa: UnifiedModel | null,
   or: UnifiedModel | null
 ): UnifiedModel {
-  if (!aa && !or) {
-    throw new Error('At least one data source required');
+  if (!aa) {
+    if (!or) {
+      throw new Error('At least one data source required');
+    }
+    return or;
   }
-  if (!aa) return or!;
   if (!or) return aa;
 
-  // Merge capabilities - prefer OR since AA doesn't provide these
   const mergedCapabilities: ModelCapabilities = {
     vision: or.capabilities.vision || aa.capabilities.vision,
     function_calling: or.capabilities.function_calling || aa.capabilities.function_calling,
@@ -136,8 +167,9 @@ export function mergeModelData(
     image_output: or.capabilities.image_output || aa.capabilities.image_output,
   };
 
+  const aaHasPricing = aa.pricing.input > 0 || aa.pricing.output > 0;
+
   return {
-    // Use OR ID as canonical
     id: or.id,
     aa_id: aa.aa_id,
     slug: or.slug || aa.slug,
@@ -146,16 +178,13 @@ export function mergeModelData(
     provider_display_name: aa.provider_display_name || or.provider_display_name,
     description: or.description || aa.description,
 
-    // Prefer AA pricing if available (more accurate), fallback to OR
-    pricing: aa.pricing.input > 0 ? aa.pricing : or.pricing,
+    pricing: aaHasPricing ? aa.pricing : or.pricing,
 
-    // Use OR for context since AA doesn't provide it
     context_window: or.context_window || aa.context_window,
     max_output_tokens: or.max_output_tokens || aa.max_output_tokens,
 
     capabilities: mergedCapabilities,
 
-    // Benchmarks and speed only from AA
     benchmarks: aa.benchmarks,
     speed: aa.speed,
 
@@ -169,19 +198,17 @@ export function mergeModelData(
 }
 
 /**
- * Parse OpenRouter price string to number per 1M tokens
- * OR prices are per-token as strings (e.g., "0.0000025")
+ * Parse OpenRouter price string to non-negative finite USD per 1M tokens.
+ * OR prices are per-token as strings (e.g., "0.0000025").
  */
 export function parseORPrice(priceStr: string | undefined): number {
   if (!priceStr) return 0;
-  const perToken = parseFloat(priceStr);
-  if (isNaN(perToken)) return 0;
-  return perToken * 1_000_000;
+  const perToken = Number(priceStr);
+  if (!Number.isFinite(perToken) || perToken < 0) return 0;
+  const perMillion = perToken * 1_000_000;
+  return Number.isFinite(perMillion) ? perMillion : 0;
 }
 
-/**
- * Infer capabilities from OpenRouter modality string
- */
 function inferCapabilitiesFromModality(
   modality: string,
   or: ORModelResponse
@@ -189,14 +216,10 @@ function inferCapabilitiesFromModality(
   const hasVision = modality.includes('image->') || modality.includes('+image');
   const hasAudio = modality.includes('audio');
 
-  // Infer function calling from known models
-  const hasFunctionCalling = inferFunctionCalling(or.id);
-  const hasJsonMode = inferJsonMode(or.id);
-
   return {
     vision: hasVision,
-    function_calling: hasFunctionCalling,
-    json_mode: hasJsonMode,
+    function_calling: inferFunctionCalling(or.id),
+    json_mode: inferJsonMode(or.id),
     streaming: true,
     system_prompts: true,
     logprobs: false,
@@ -206,12 +229,8 @@ function inferCapabilitiesFromModality(
   };
 }
 
-/**
- * Infer function calling support from model ID
- */
 function inferFunctionCalling(modelId: string): boolean {
   const lower = modelId.toLowerCase();
-  // Most modern models support function calling
   const supportedPrefixes = [
     'openai/gpt-4',
     'openai/gpt-3.5-turbo',
@@ -225,12 +244,8 @@ function inferFunctionCalling(modelId: string): boolean {
   return supportedPrefixes.some((p) => lower.startsWith(p));
 }
 
-/**
- * Infer JSON mode support from model ID
- */
 function inferJsonMode(modelId: string): boolean {
   const lower = modelId.toLowerCase();
-  // JSON mode is well-supported by major providers
   const supportedPrefixes = [
     'openai/gpt-4',
     'openai/gpt-3.5-turbo',
@@ -240,20 +255,13 @@ function inferJsonMode(modelId: string): boolean {
   return supportedPrefixes.some((p) => lower.startsWith(p));
 }
 
-/**
- * Infer max output tokens from context window
- */
 function inferMaxOutput(contextWindow: number): number {
-  // Typical ratios: smaller models have lower output limits
   if (contextWindow >= 200000) return 8192;
   if (contextWindow >= 128000) return 4096;
   if (contextWindow >= 32000) return 4096;
   return 2048;
 }
 
-/**
- * Create URL-friendly slug from model name
- */
 function slugify(name: string): string {
   return name
     .toLowerCase()
@@ -261,20 +269,9 @@ function slugify(name: string): string {
     .replace(/^-|-$/g, '');
 }
 
-/**
- * Capitalize provider name for display
- */
 function capitalizeProvider(provider: string): string {
-  const displayNames: Record<string, string> = {
-    openai: 'OpenAI',
-    anthropic: 'Anthropic',
-    google: 'Google',
-    'meta-llama': 'Meta',
-    mistralai: 'Mistral AI',
-    deepseek: 'DeepSeek',
-    cohere: 'Cohere',
-    ai21: 'AI21 Labs',
-    perplexity: 'Perplexity',
-  };
-  return displayNames[provider] || provider.charAt(0).toUpperCase() + provider.slice(1);
+  const known = PROVIDER_DISPLAY_NAMES.get(provider);
+  if (known) return known;
+  if (provider.length === 0) return 'Unknown';
+  return provider.charAt(0).toUpperCase() + provider.slice(1);
 }

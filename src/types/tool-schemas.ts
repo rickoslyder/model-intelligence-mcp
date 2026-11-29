@@ -1,4 +1,4 @@
-import type { UnifiedModel, ModelBenchmarks, ModelSpeed, ModelCapabilities } from './unified-model.js';
+import type { UnifiedModel, ModelCapabilities } from './unified-model.js';
 
 /**
  * Query parser types
@@ -188,12 +188,4 @@ export interface ComparisonResult {
   models: UnifiedModel[];
   comparison_table: ComparisonRow[];
   summary: string;
-}
-
-/**
- * Tool handler context
- */
-export interface ToolContext {
-  modelService: unknown;               // Will be ModelService
-  cache: unknown;                      // Will be CacheManager
 }

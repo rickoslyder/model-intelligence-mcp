@@ -5,6 +5,8 @@ describe('CacheManager', () => {
   let cache: CacheManager;
 
   beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
     cache = new CacheManager({
       defaultTTL: 1000, // 1 second for fast tests
     });
@@ -12,6 +14,7 @@ describe('CacheManager', () => {
 
   afterEach(() => {
     cache.shutdown();
+    vi.useRealTimers();
   });
 
   describe('get/set', () => {
@@ -24,23 +27,23 @@ describe('CacheManager', () => {
       expect(cache.get('nonexistent')).toBeNull();
     });
 
-    it('returns null for expired entries', async () => {
+    it('returns null for expired entries', () => {
       cache.set('expiring', 'value', 50); // 50ms TTL
 
       expect(cache.get('expiring')).toBe('value');
 
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      vi.advanceTimersByTime(100);
 
       expect(cache.get('expiring')).toBeNull();
     });
 
-    it('uses custom TTL when provided', async () => {
+    it('uses custom TTL when provided', () => {
       cache.set('custom', 'value', 500);
 
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      vi.advanceTimersByTime(300);
       expect(cache.get('custom')).toBe('value'); // Still valid
 
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      vi.advanceTimersByTime(300);
       expect(cache.get('custom')).toBeNull(); // Expired
     });
   });
@@ -55,11 +58,11 @@ describe('CacheManager', () => {
       expect(cache.has('missing')).toBe(false);
     });
 
-    it('returns false for expired keys', async () => {
+    it('returns false for expired keys', () => {
       cache.set('expiring', 'value', 50);
       expect(cache.has('expiring')).toBe(true);
 
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      vi.advanceTimersByTime(100);
       expect(cache.has('expiring')).toBe(false);
     });
   });
