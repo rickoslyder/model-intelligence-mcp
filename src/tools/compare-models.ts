@@ -2,7 +2,9 @@ import type { CompareModelsArgs, ComparisonResult, ComparisonRow } from '../type
 import type { UnifiedModel } from '../types/unified-model.js';
 import type { ModelService } from '../services/model-service.js';
 import type { CacheManager } from '../cache/cache-manager.js';
-import { ValidationError } from '../utils/errors.js';
+import { compareStringsDeterministic, nonNegativeFinite } from '../core/ranking-policy.js';
+import { isForbiddenKey, validateCompareModelsArgs } from '../core/validators.js';
+import { ValidationError, unwrapValidation } from '../utils/errors.js';
 
 export interface CompareModelsContext {
   modelService: ModelService;
@@ -10,57 +12,56 @@ export interface CompareModelsContext {
 }
 
 /**
- * Compare multiple models side-by-side
+ * Compare multiple models side-by-side with deterministic winner tie-breaking.
  */
 export async function compareModels(
   args: CompareModelsArgs,
   context: CompareModelsContext
 ): Promise<ComparisonResult> {
+  const validated = unwrapValidation(validateCompareModelsArgs(args));
   const { modelService } = context;
-  const { model_ids, aspects = ['all'] } = args;
+  const { model_ids } = validated;
+  const aspects = validated.aspects ?? ['all'];
 
-  // Validate input
-  if (!model_ids || model_ids.length < 2) {
-    throw new ValidationError('At least 2 model_ids are required', 'model_ids');
-  }
-
-  if (model_ids.length > 5) {
-    throw new ValidationError('Maximum 5 models for comparison', 'model_ids');
-  }
-
-  // Fetch all models
   const models = await modelService.compareModels(model_ids);
 
   if (models.length < 2) {
     throw new ValidationError('At least 2 valid models required for comparison', 'model_ids');
   }
 
-  // Determine which aspects to include
   const includeAll = aspects.includes('all');
   const includePricing = includeAll || aspects.includes('pricing');
   const includeCapabilities = includeAll || aspects.includes('capabilities');
   const includeBenchmarks = includeAll || aspects.includes('benchmarks');
   const includeSpeed = includeAll || aspects.includes('speed');
 
-  // Build comparison table
   const table: ComparisonRow[] = [];
 
-  // Basic info (always included)
   table.push(buildRow('Provider', models, (m) => m.provider));
   table.push(buildRow('Context Window', models, (m) => formatNumber(m.context_window)));
   table.push(buildRow('Max Output', models, (m) => formatNumber(m.max_output_tokens)));
 
-  // Pricing
   if (includePricing) {
     table.push(
-      buildRow('Input Price', models, (m) => `$${m.pricing.input}/1M`, (m) => m.pricing.input, 'lowest')
+      buildRow(
+        'Input Price',
+        models,
+        (m) => `$${nonNegativeFinite(m.pricing.input, 0)}/1M`,
+        (m) => m.pricing.input,
+        'lowest'
+      )
     );
     table.push(
-      buildRow('Output Price', models, (m) => `$${m.pricing.output}/1M`, (m) => m.pricing.output, 'lowest')
+      buildRow(
+        'Output Price',
+        models,
+        (m) => `$${nonNegativeFinite(m.pricing.output, 0)}/1M`,
+        (m) => m.pricing.output,
+        'lowest'
+      )
     );
   }
 
-  // Capabilities
   if (includeCapabilities) {
     table.push(buildRow('Vision', models, (m) => m.capabilities.vision));
     table.push(buildRow('Function Calling', models, (m) => m.capabilities.function_calling));
@@ -68,7 +69,6 @@ export async function compareModels(
     table.push(buildRow('Audio Input', models, (m) => m.capabilities.audio_input));
   }
 
-  // Benchmarks
   if (includeBenchmarks) {
     table.push(
       buildRow(
@@ -108,7 +108,6 @@ export async function compareModels(
     );
   }
 
-  // Speed
   if (includeSpeed) {
     table.push(
       buildRow(
@@ -123,14 +122,13 @@ export async function compareModels(
       buildRow(
         'Time to First Token',
         models,
-        (m) => (m.speed?.ttft_ms ? `${m.speed.ttft_ms}ms` : null),
+        (m) => (m.speed?.ttft_ms !== undefined ? `${m.speed.ttft_ms}ms` : null),
         (m) => m.speed?.ttft_ms,
         'lowest'
       )
     );
   }
 
-  // Generate summary
   const summary = generateSummary(models, table);
 
   return {
@@ -140,12 +138,9 @@ export async function compareModels(
   };
 }
 
-/**
- * Build a comparison row
- */
 function buildRow(
   aspect: string,
-  models: UnifiedModel[],
+  models: readonly UnifiedModel[],
   valueExtractor: (m: UnifiedModel) => string | number | boolean | null,
   numericExtractor?: (m: UnifiedModel) => number | undefined,
   winCondition?: 'highest' | 'lowest'
@@ -153,49 +148,52 @@ function buildRow(
   const values: Record<string, string | number | boolean | null> = {};
 
   for (const model of models) {
-    values[model.id] = valueExtractor(model);
+    if (!isForbiddenKey(model.id)) {
+      values[model.id] = valueExtractor(model);
+    }
   }
 
   let winner: string | undefined;
 
   if (numericExtractor && winCondition) {
-    const candidates = models
-      .map((m) => ({ id: m.id, value: numericExtractor(m) }))
-      .filter((c) => c.value !== undefined);
+    const candidates: { id: string; value: number }[] = [];
+    for (const model of models) {
+      const value = numericExtractor(model);
+      if (typeof value === 'number' && Number.isFinite(value)) {
+        candidates.push({ id: model.id, value });
+      }
+    }
 
     if (candidates.length > 0) {
-      const sorted =
-        winCondition === 'highest'
-          ? candidates.sort((a, b) => (b.value ?? 0) - (a.value ?? 0))
-          : candidates.sort((a, b) => (a.value ?? 0) - (b.value ?? 0));
+      candidates.sort((a, b) => {
+        const diff = winCondition === 'highest' ? b.value - a.value : a.value - b.value;
+        if (diff !== 0) {
+          return diff;
+        }
+        return compareStringsDeterministic(a.id, b.id);
+      });
 
-      winner = sorted[0].id;
+      winner = candidates[0].id;
     }
   }
 
   return { aspect, values, winner };
 }
 
-/**
- * Format large numbers for display
- */
 function formatNumber(n: number): string {
-  if (n >= 1000000) {
-    return `${(n / 1000000).toFixed(1)}M`;
+  const safe = nonNegativeFinite(n, 0);
+  if (safe >= 1000000) {
+    return `${(safe / 1000000).toFixed(1)}M`;
   }
-  if (n >= 1000) {
-    return `${(n / 1000).toFixed(0)}K`;
+  if (safe >= 1000) {
+    return `${(safe / 1000).toFixed(0)}K`;
   }
-  return n.toString();
+  return safe.toString();
 }
 
-/**
- * Generate a natural language summary of the comparison
- */
-function generateSummary(models: UnifiedModel[], table: ComparisonRow[]): string {
+function generateSummary(models: readonly UnifiedModel[], table: readonly ComparisonRow[]): string {
   const parts: string[] = [];
 
-  // Find overall winners in key categories
   const priceWinner = table.find((r) => r.aspect === 'Output Price')?.winner;
   const intelligenceWinner = table.find((r) => r.aspect === 'Intelligence Index')?.winner;
   const codingWinner = table.find((r) => r.aspect === 'Coding Index')?.winner;
@@ -215,7 +213,9 @@ function generateSummary(models: UnifiedModel[], table: ComparisonRow[]): string
   if (priceWinner) {
     const model = models.find((m) => m.id === priceWinner);
     if (model) {
-      parts.push(`${getName(priceWinner)} is most cost-effective at $${model.pricing.output}/1M output tokens`);
+      parts.push(
+        `${getName(priceWinner)} is most cost-effective at $${nonNegativeFinite(model.pricing.output, 0)}/1M output tokens`
+      );
     }
   }
 

@@ -5,6 +5,7 @@ export interface RateLimiterConfig {
   maxRequests: number;
   windowMs: number;
   warningThreshold?: number;
+  now?: () => number;
 }
 
 export interface RateLimitStatus {
@@ -14,17 +15,21 @@ export interface RateLimitStatus {
 }
 
 /**
- * Sliding window rate limiter for API request throttling
+ * Sliding window rate limiter for API request throttling with injectable clock.
  */
 export class RateLimiter {
   private requests: number[] = [];
-  private config: RateLimiterConfig;
+  private readonly maxRequests: number;
+  private readonly windowMs: number;
+  private readonly warningThreshold: number;
+  private readonly now: () => number;
 
   constructor(config: RateLimiterConfig) {
-    this.config = {
-      ...config,
-      warningThreshold: config.warningThreshold ?? Math.floor(config.maxRequests * 0.9),
-    };
+    this.maxRequests = Math.max(1, Math.floor(config.maxRequests));
+    this.windowMs = Math.max(1, Math.floor(config.windowMs));
+    this.warningThreshold =
+      config.warningThreshold ?? Math.floor(this.maxRequests * 0.9);
+    this.now = config.now ?? (() => Date.now());
   }
 
   /**
@@ -32,15 +37,12 @@ export class RateLimiter {
    * Throws RateLimitError if limit exceeded.
    */
   acquire(): void {
-    const now = Date.now();
-    const windowStart = now - this.config.windowMs;
+    const now = this.now();
+    this.pruneExpired(now);
 
-    // Remove expired requests
-    this.requests = this.requests.filter((t) => t > windowStart);
-
-    if (this.requests.length >= this.config.maxRequests) {
+    if (this.requests.length >= this.maxRequests) {
       const oldestRequest = this.requests[0];
-      const waitTimeMs = oldestRequest + this.config.windowMs - now;
+      const waitTimeMs = Math.max(1, oldestRequest + this.windowMs - now);
       const waitTimeSec = Math.ceil(waitTimeMs / 1000);
 
       throw new RateLimitError(
@@ -49,12 +51,11 @@ export class RateLimiter {
       );
     }
 
-    // Warn if approaching limit
-    if (this.requests.length >= this.config.warningThreshold!) {
+    if (this.requests.length >= this.warningThreshold) {
       logger.warn('Approaching rate limit', {
         used: this.requests.length,
-        max: this.config.maxRequests,
-        remaining: this.config.maxRequests - this.requests.length,
+        max: this.maxRequests,
+        remaining: this.maxRequests - this.requests.length,
       });
     }
 
@@ -65,17 +66,16 @@ export class RateLimiter {
    * Get current rate limit status
    */
   getStatus(): RateLimitStatus {
-    const now = Date.now();
-    const windowStart = now - this.config.windowMs;
-    this.requests = this.requests.filter((t) => t > windowStart);
+    const now = this.now();
+    this.pruneExpired(now);
 
     const oldestRequest = this.requests[0];
-    const resetsAt = oldestRequest
-      ? new Date(oldestRequest + this.config.windowMs)
-      : new Date(now + this.config.windowMs);
+    const resetsAt = oldestRequest !== undefined
+      ? new Date(oldestRequest + this.windowMs)
+      : new Date(now + this.windowMs);
 
     return {
-      remaining: this.config.maxRequests - this.requests.length,
+      remaining: Math.max(0, this.maxRequests - this.requests.length),
       resetsAt,
       usedToday: this.requests.length,
     };
@@ -85,10 +85,9 @@ export class RateLimiter {
    * Check if a request can be made without throwing
    */
   canAcquire(): boolean {
-    const now = Date.now();
-    const windowStart = now - this.config.windowMs;
-    const validRequests = this.requests.filter((t) => t > windowStart);
-    return validRequests.length < this.config.maxRequests;
+    const now = this.now();
+    this.pruneExpired(now);
+    return this.requests.length < this.maxRequests;
   }
 
   /**
@@ -96,6 +95,17 @@ export class RateLimiter {
    */
   reset(): void {
     this.requests = [];
+  }
+
+  private pruneExpired(now: number): void {
+    const windowStart = now - this.windowMs;
+    let firstValid = 0;
+    while (firstValid < this.requests.length && this.requests[firstValid] <= windowStart) {
+      firstValid++;
+    }
+    if (firstValid > 0) {
+      this.requests.splice(0, firstValid);
+    }
   }
 }
 

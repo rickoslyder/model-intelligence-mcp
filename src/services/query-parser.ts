@@ -1,70 +1,91 @@
 import type {
   ParsedQuery,
-  ModelFilters,
   QueryIntent,
   CapabilityKey,
   SortField,
 } from '../types/tool-schemas.js';
+import { TOOL_POLICY_TABLE } from '../core/tool-policy.js';
+
+interface PricePattern {
+  readonly pattern: RegExp;
+  readonly extract: (match: RegExpMatchArray) => number;
+}
+
+const MAX_QUERY_LEN = TOOL_POLICY_TABLE.consult_model_database.maxInputLength;
 
 /**
- * Natural language query parser
- * Extracts intent, filters, and preferences from user queries using regex patterns
+ * Deterministic, bounded, ReDoS-safe natural language query parser.
+ * Extracts intent, filters, and sort preferences using linear-time non-backtracking patterns.
  */
 export class QueryParser {
-  // Price patterns: "under $X", "less than $X", "$X/1M", "budget", "cheapest"
-  private pricePatterns = [
-    { pattern: /under\s*\$?(\d+(?:\.\d+)?)/i, extractor: (m: RegExpMatchArray) => parseFloat(m[1]) },
-    { pattern: /less\s+than\s*\$?(\d+(?:\.\d+)?)/i, extractor: (m: RegExpMatchArray) => parseFloat(m[1]) },
-    { pattern: /max(?:imum)?\s*(?:price\s*)?\$?(\d+(?:\.\d+)?)/i, extractor: (m: RegExpMatchArray) => parseFloat(m[1]) },
-    { pattern: /budget\s*(?:of\s*)?\$?(\d+(?:\.\d+)?)/i, extractor: (m: RegExpMatchArray) => parseFloat(m[1]) },
-    { pattern: /\$?(\d+(?:\.\d+)?)\s*(?:per|\/)\s*(?:1?m(?:illion)?|1m)/i, extractor: (m: RegExpMatchArray) => parseFloat(m[1]) },
+  // Bounded whitespace & digit quantifiers eliminate catastrophic backtracking
+  private readonly pricePatterns: readonly PricePattern[] = [
+    {
+      pattern: /\bunder\s{0,8}\$?(\d{1,7}(?:\.\d{1,4})?)/i,
+      extract: (m) => Number.parseFloat(m[1]),
+    },
+    {
+      pattern: /\bless\s{1,8}than\s{0,8}\$?(\d{1,7}(?:\.\d{1,4})?)/i,
+      extract: (m) => Number.parseFloat(m[1]),
+    },
+    {
+      pattern: /\bmax(?:imum)?\s{0,8}(?:price\s{1,8})?\$?(\d{1,7}(?:\.\d{1,4})?)/i,
+      extract: (m) => Number.parseFloat(m[1]),
+    },
+    {
+      pattern: /\bbudget\s{0,8}(?:of\s{1,8})?\$?(\d{1,7}(?:\.\d{1,4})?)/i,
+      extract: (m) => Number.parseFloat(m[1]),
+    },
+    {
+      pattern: /\$?(\d{1,7}(?:\.\d{1,4})?)\s{0,8}(?:per|\/)\s{0,8}(?:1?m(?:illion)?|1m)\b/i,
+      extract: (m) => Number.parseFloat(m[1]),
+    },
   ];
 
-  // Capability patterns
-  private capabilityPatterns: Record<CapabilityKey, RegExp[]> = {
-    vision: [/vision/i, /image/i, /see/i, /visual/i, /multimodal/i, /picture/i],
-    function_calling: [/function\s*call/i, /tool\s*use/i, /tools?/i, /function/i],
-    json_mode: [/json/i, /structured\s*output/i],
-    audio_input: [/audio/i, /voice/i, /speech/i, /listen/i],
-  };
+  private readonly capabilityPatterns: ReadonlyArray<readonly [CapabilityKey, readonly RegExp[]]> = [
+    ['vision', [/\bvision\b/i, /\bimages?\b/i, /\bsee\b/i, /\bvisual\b/i, /\bmultimodal\b/i, /\bpictures?\b/i]],
+    ['function_calling', [/\bfunction\s{0,4}call/i, /\btool\s{0,4}use\b/i, /\btools?\b/i, /\bfunction\b/i]],
+    ['json_mode', [/\bjson\b/i, /\bstructured\s{1,4}output\b/i]],
+    ['audio_input', [/\baudio\b/i, /\bvoice\b/i, /\bspeech\b/i, /\blisten\b/i]],
+  ];
 
-  // Provider patterns
-  private providerPatterns: Record<string, RegExp> = {
-    openai: /openai|gpt|o1|o3|chatgpt/i,
-    anthropic: /anthropic|claude/i,
-    google: /google|gemini|bard/i,
-    'meta-llama': /meta|llama/i,
-    mistralai: /mistral|mixtral/i,
-    deepseek: /deepseek/i,
-    cohere: /cohere|command/i,
-    perplexity: /perplexity/i,
-  };
+  private readonly providerPatterns: ReadonlyArray<readonly [string, RegExp]> = [
+    ['openai', /\b(?:openai|gpt|o1|o3|chatgpt)\b|gpt-?4/i],
+    ['anthropic', /\b(?:anthropic|claude)\b/i],
+    ['google', /\b(?:google|gemini|bard)\b/i],
+    ['meta-llama', /\b(?:meta|llama)\b/i],
+    ['mistralai', /\b(?:mistral|mixtral)\b/i],
+    ['deepseek', /\bdeepseek\b/i],
+    ['cohere', /\b(?:cohere|command)\b/i],
+    ['perplexity', /\bperplexity\b/i],
+  ];
 
-  // Intent patterns
-  private intentPatterns: Record<QueryIntent, RegExp> = {
-    compare: /compare|vs\.?|versus|difference|between|better/i,
-    lookup: /what\s+is|info\s+(?:on|about)|details?\s+(?:for|on|about)|tell\s+me\s+about/i,
-    list: /list|show\s+(?:me\s+)?all|available|what\s+models/i,
-    recommend: /best|recommend|suggest|which|top|good|suitable/i,
-  };
+  private readonly intentPatterns: ReadonlyArray<readonly [QueryIntent, RegExp]> = [
+    ['compare', /\b(?:compare|vs\.?|versus|difference|between|better)\b/i],
+    ['lookup', /\b(?:what\s{1,4}is|info\s{1,4}(?:on|about)|details?\s{1,4}(?:for|on|about)|tell\s{1,4}me\s{1,4}about)\b/i],
+    ['list', /\b(?:list|show\s{1,4}(?:me\s{1,4})?all|available|what\s{1,4}models)\b/i],
+    ['recommend', /\b(?:best|recommend|suggest|which|top|good|suitable)\b/i],
+  ];
 
-  // Model name patterns
-  private modelPatterns = [
-    /gpt-?4o?(?:-mini)?(?:-\d+)?/gi,
-    /o[13](?:-mini|-pro|-preview)?/gi,
-    /claude[- ]?3\.?5?[- ]?(?:sonnet|opus|haiku)?(?:-\d+)?/gi,
-    /gemini[- ]?(?:pro|ultra|flash)?[- ]?(?:1\.?5|2\.?0)?/gi,
-    /llama[- ]?3\.?[123]?(?:-\d+b)?/gi,
-    /mistral[- ]?(?:large|medium|small|nemo)?/gi,
-    /mixtral[- ]?(?:8x7b|8x22b)?/gi,
-    /deepseek[- ]?(?:v3|coder|chat)?/gi,
-    /command[- ]?(?:r|r-plus)?/gi,
+  // Patterns executed via fresh RegExp / matchAll (never stateful .test/.exec)
+  private readonly modelPatternSources: readonly string[] = [
+    'gpt-?4o?(?:-mini)?(?:-\\d{1,8})?',
+    '\\bo[13](?:-mini|-pro|-preview)?\\b',
+    'claude[- ]?3(?:\\.5)?(?:[- ](?:sonnet|opus|haiku))?(?:-\\d{1,8})?',
+    'gemini(?:[- ](?:pro|ultra|flash))?(?:[- ](?:1\\.5|2\\.0))?',
+    'llama[- ]?3(?:\\.[123])?(?:-\\d{1,4}b)?',
+    'mistral(?:[- ](?:large|medium|small|nemo))?',
+    'mixtral(?:[- ](?:8x7b|8x22b))?',
+    'deepseek(?:[- ](?:v3|coder|chat))?',
+    'command(?:[- ](?:r-plus|r))?',
   ];
 
   /**
-   * Parse a natural language query into structured filters
+   * Parse a natural language query into structured filters (bounded & deterministic).
    */
-  parse(query: string): ParsedQuery {
+  parse(rawInput: string): ParsedQuery {
+    const query = rawInput.slice(0, MAX_QUERY_LEN);
+
     const result: ParsedQuery = {
       intent: this.detectIntent(query),
       filters: {},
@@ -74,30 +95,27 @@ export class QueryParser {
       rawQuery: query,
     };
 
-    // Extract price constraints
-    result.filters.maxPrice = this.extractMaxPrice(query);
+    const maxPrice = this.extractMaxPrice(query);
+    if (maxPrice !== undefined) {
+      result.filters.maxPrice = maxPrice;
+    }
 
-    // Extract capabilities
     const capabilities = this.extractCapabilities(query);
     if (capabilities.length > 0) {
       result.filters.requiredCapabilities = capabilities;
     }
 
-    // Extract providers
     const providers = this.extractProviders(query);
     if (providers.length > 0) {
       result.filters.providers = providers;
     }
 
-    // Extract specific models mentioned
     result.specificModels = this.extractModelNames(query);
 
-    // Determine sort preference based on query content
     const { sortBy, sortOrder } = this.extractSortPreference(query);
     result.sortBy = sortBy;
     result.sortOrder = sortOrder;
 
-    // Override intent for comparison if multiple models mentioned
     if (result.specificModels.length >= 2) {
       result.intent = 'compare';
     }
@@ -105,46 +123,37 @@ export class QueryParser {
     return result;
   }
 
-  /**
-   * Detect the primary intent of the query
-   */
   private detectIntent(query: string): QueryIntent {
-    // Check explicit intent patterns
-    for (const [intent, pattern] of Object.entries(this.intentPatterns) as [QueryIntent, RegExp][]) {
+    for (const [intent, pattern] of this.intentPatterns) {
       if (pattern.test(query)) {
         return intent;
       }
     }
-    // Default to recommend
     return 'recommend';
   }
 
-  /**
-   * Extract maximum price constraint
-   */
   private extractMaxPrice(query: string): number | undefined {
-    for (const { pattern, extractor } of this.pricePatterns) {
-      const match = query.match(pattern);
+    for (const { pattern, extract } of this.pricePatterns) {
+      const match = pattern.exec(query);
       if (match) {
-        return extractor(match);
+        const value = extract(match);
+        if (Number.isFinite(value) && value >= 0) {
+          return value;
+        }
       }
     }
 
-    // Handle "cheapest" or "budget" without explicit number
-    if (/cheapest|budget|cheap|affordable|inexpensive/i.test(query)) {
-      return 5; // Default budget threshold: $5/1M tokens
+    if (/\b(?:cheapest|budget|cheap|affordable|inexpensive)\b/i.test(query)) {
+      return 5;
     }
 
     return undefined;
   }
 
-  /**
-   * Extract required capabilities
-   */
   private extractCapabilities(query: string): CapabilityKey[] {
     const capabilities: CapabilityKey[] = [];
 
-    for (const [cap, patterns] of Object.entries(this.capabilityPatterns) as [CapabilityKey, RegExp[]][]) {
+    for (const [cap, patterns] of this.capabilityPatterns) {
       if (patterns.some((p) => p.test(query))) {
         capabilities.push(cap);
       }
@@ -153,13 +162,10 @@ export class QueryParser {
     return capabilities;
   }
 
-  /**
-   * Extract provider filters
-   */
   private extractProviders(query: string): string[] {
     const providers: string[] = [];
 
-    for (const [provider, pattern] of Object.entries(this.providerPatterns)) {
+    for (const [provider, pattern] of this.providerPatterns) {
       if (pattern.test(query)) {
         providers.push(provider);
       }
@@ -168,59 +174,53 @@ export class QueryParser {
     return providers;
   }
 
-  /**
-   * Extract specific model names mentioned
-   */
   private extractModelNames(query: string): string[] {
+    const seen = new Set<string>();
     const models: string[] = [];
 
-    for (const pattern of this.modelPatterns) {
-      const matches = query.match(pattern);
-      if (matches) {
-        models.push(...matches.map((m) => m.toLowerCase().trim()));
+    for (const source of this.modelPatternSources) {
+      const regex = new RegExp(source, 'gi');
+      for (const match of query.matchAll(regex)) {
+        const normalized = match[0].toLowerCase().trim();
+        if (normalized.length > 0 && !seen.has(normalized)) {
+          seen.add(normalized);
+          models.push(normalized);
+        }
       }
     }
 
-    // Deduplicate
-    return [...new Set(models)];
+    return models;
   }
 
-  /**
-   * Determine sort preference from query content
-   */
   private extractSortPreference(query: string): { sortBy: SortField; sortOrder: 'asc' | 'desc' } {
-    // Check for explicit sort keywords
-    if (/cheapest|lowest\s*(?:cost|price)|affordable/i.test(query)) {
+    if (/\b(?:cheapest|lowest\s{0,4}(?:cost|price)|affordable)\b/i.test(query)) {
       return { sortBy: 'price', sortOrder: 'asc' };
     }
-    if (/fastest|quickest|lowest\s*latency|speed/i.test(query)) {
+    if (/\b(?:fastest|quickest|lowest\s{0,4}latency|speed)\b/i.test(query)) {
       return { sortBy: 'speed', sortOrder: 'desc' };
     }
-    if (/longest\s*context|most\s*context|large\s*context/i.test(query)) {
+    if (/\b(?:longest|most|large)\s{0,4}context\b/i.test(query)) {
       return { sortBy: 'context', sortOrder: 'desc' };
     }
-
-    // Check for capability-based sorting
-    if (/coding|code|programming|developer|engineer/i.test(query)) {
+    if (/\b(?:coding|code|programming|developer|engineer)\b/i.test(query)) {
       return { sortBy: 'coding', sortOrder: 'desc' };
     }
-    if (/math|mathematical|reasoning|logic/i.test(query)) {
+    if (/\b(?:math|mathematical|reasoning|logic)\b/i.test(query)) {
       return { sortBy: 'math', sortOrder: 'desc' };
     }
 
-    // Default to intelligence index
     return { sortBy: 'intelligence', sortOrder: 'desc' };
   }
 
   /**
-   * Build human-readable interpretation of parsed query
+   * Build human-readable interpretation of parsed query.
    */
   buildInterpretation(parsed: ParsedQuery): string {
     const parts: string[] = [];
 
     parts.push(`Intent: ${parsed.intent}`);
 
-    if (parsed.filters.maxPrice) {
+    if (parsed.filters.maxPrice !== undefined) {
       parts.push(`Max price: $${parsed.filters.maxPrice}/1M tokens`);
     }
 
@@ -242,5 +242,4 @@ export class QueryParser {
   }
 }
 
-// Singleton instance
 export const queryParser = new QueryParser();

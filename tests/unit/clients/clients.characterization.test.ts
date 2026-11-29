@@ -6,8 +6,8 @@ import { APIError, RateLimitError } from '../../../src/utils/errors.js';
 import { mockAAModels, mockORModels } from '../../fixtures/index.js';
 
 class TestClient extends BaseClient {
-  async request<T>(endpoint: string): Promise<T> {
-    return this.fetchWithRetry<T>(endpoint);
+  async request(endpoint: string): Promise<unknown> {
+    return this.fetchWithRetry(endpoint);
   }
 }
 
@@ -40,7 +40,7 @@ describe('HTTP Clients Characterization', () => {
         maxRetries: 2,
       });
 
-      const res = await client.request<{ ok: boolean }>('/test');
+      const res = await client.request('/test');
       expect(res).toEqual({ ok: true });
       expect(globalThis.fetch).toHaveBeenCalledTimes(1);
     });
@@ -54,6 +54,7 @@ describe('HTTP Clients Characterization', () => {
         baseUrl: 'https://artificialanalysis.ai/api/v2',
         timeout: 5000,
         maxRetries: 3,
+        sleep: async () => undefined,
       });
 
       await expect(client.request('/missing')).rejects.toThrow(APIError);
@@ -76,11 +77,10 @@ describe('HTTP Clients Characterization', () => {
         baseUrl: 'https://artificialanalysis.ai/api/v2',
         timeout: 5000,
         maxRetries: 2,
+        sleep: async () => undefined,
       });
 
-      const promise = client.request<{ recovered: boolean }>('/flaky');
-      await vi.runAllTimersAsync();
-      const res = await promise;
+      const res = await client.request('/flaky');
       expect(res).toEqual({ recovered: true });
       expect(fetchMock).toHaveBeenCalledTimes(2);
     });

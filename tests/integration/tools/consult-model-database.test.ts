@@ -1,7 +1,9 @@
-import { describe, it, expect, beforeAll, vi } from 'vitest';
+import { describe, it, expect, beforeAll } from 'vitest';
 import { consultModelDatabase } from '../../../src/tools/consult-model-database.js';
 import { ModelService } from '../../../src/services/model-service.js';
 import { CacheManager } from '../../../src/cache/cache-manager.js';
+import type { ArtificialAnalysisClient } from '../../../src/clients/artificial-analysis.js';
+import type { OpenRouterClient } from '../../../src/clients/openrouter.js';
 import { createMockAAClient, createMockORClient } from '../../fixtures/index.js';
 
 describe('consult_model_database tool', () => {
@@ -15,8 +17,8 @@ describe('consult_model_database tool', () => {
 
     cache = new CacheManager({ defaultTTL: 3600000 });
     modelService = new ModelService({
-      aaClient: aaClient as any,
-      orClient: orClient as any,
+      aaClient: aaClient as unknown as ArtificialAnalysisClient,
+      orClient: orClient as unknown as OpenRouterClient,
       cache,
     });
   });
