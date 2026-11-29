@@ -1,0 +1,6 @@
+name = "model_intel_tables"
+version = "0.1.0"
+defaultTargets = ["ModelIntelTables"]
+
+[[lean_lib]]
+name = "ModelIntelTables"

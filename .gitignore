@@ -29,3 +29,9 @@ coverage/
 npm-debug.log*
 cache.json.tmp
 .claude/
+
+# Formal verification build/state artifacts
+formal/lean/.lake/
+formal/tla/states/
+__pycache__/
+*.pyc
