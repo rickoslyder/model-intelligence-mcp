@@ -1,3 +1,7 @@
-export { CacheManager, TTL } from './cache-manager.js';
-export { MemoryStore } from './memory-store.js';
-export { FileStore } from './file-store.js';
+export { CacheManager, TTL, type GetOrRefreshOptions } from './cache-manager.js';
+export { MemoryStore, type MemoryStoreOptions, type MemoryInspection } from './memory-store.js';
+export {
+  FileStore,
+  sanitizeCacheKeyToFilename,
+  type FileStoreOptions,
+} from './file-store.js';

@@ -1,7 +1,8 @@
 import type { BenchmarkArgs, BenchmarkResult } from '../types/tool-schemas.js';
 import type { ModelService } from '../services/model-service.js';
 import type { CacheManager } from '../cache/cache-manager.js';
-import { ModelNotFoundError, ValidationError } from '../utils/errors.js';
+import { validateBenchmarkArgs } from '../core/validators.js';
+import { ModelNotFoundError, unwrapValidation } from '../utils/errors.js';
 import { idMapper } from '../utils/id-mapper.js';
 
 export interface BenchmarkContext {
@@ -10,19 +11,16 @@ export interface BenchmarkContext {
 }
 
 /**
- * Get benchmark scores and performance indices for a model
+ * Get benchmark scores and performance indices for a model.
  */
 export async function getModelBenchmarks(
   args: BenchmarkArgs,
   context: BenchmarkContext
 ): Promise<BenchmarkResult> {
+  const validated = unwrapValidation(validateBenchmarkArgs(args));
   const { modelService, cache } = context;
-  const { model_id, benchmarks = ['all'] } = args;
-
-  // Validate input
-  if (!model_id || model_id.trim().length === 0) {
-    throw new ValidationError('model_id is required', 'model_id');
-  }
+  const { model_id } = validated;
+  const benchmarks = validated.benchmarks ?? ['all'];
 
   const model = await modelService.getModel(model_id);
 
@@ -31,7 +29,6 @@ export async function getModelBenchmarks(
     throw new ModelNotFoundError(model_id, suggestions);
   }
 
-  // Determine which benchmark categories to include
   const includeAll = benchmarks.includes('all');
   const includeIntelligence = includeAll || benchmarks.includes('intelligence');
   const includeCoding = includeAll || benchmarks.includes('coding');
@@ -39,7 +36,6 @@ export async function getModelBenchmarks(
   const includeArena = includeAll || benchmarks.includes('arena_elo');
   const includeSpeed = includeAll || benchmarks.includes('speed');
 
-  // Get cache freshness
   const stats = cache.getStats();
 
   const result: BenchmarkResult = {
@@ -53,7 +49,6 @@ export async function getModelBenchmarks(
     source: 'artificial_analysis',
   };
 
-  // Populate indices
   if (model.benchmarks) {
     if (includeIntelligence && model.benchmarks.intelligence_index !== undefined) {
       result.indices.intelligence_index = model.benchmarks.intelligence_index;
@@ -74,7 +69,6 @@ export async function getModelBenchmarks(
     }
   }
 
-  // Populate speed metrics
   if (includeSpeed && model.speed) {
     if (model.speed.tokens_per_second !== undefined) {
       result.speed_metrics.tokens_per_second = model.speed.tokens_per_second;
@@ -89,9 +83,6 @@ export async function getModelBenchmarks(
       result.speed_metrics.latency_p95_ms = model.speed.latency_p95_ms;
     }
   }
-
-  // Note: If no benchmark data available, fields will be empty objects
-  // This is expected for models only in OpenRouter
 
   return result;
 }

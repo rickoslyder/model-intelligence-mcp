@@ -2,28 +2,26 @@
 
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { createServer } from './server.js';
+import { getErrorMessage } from './utils/errors.js';
 import { logger } from './utils/logger.js';
 
 /**
- * Main entry point for the Model Intelligence MCP Server
+ * Main entry point for the Model Intelligence MCP Server.
  */
 async function main(): Promise<void> {
   logger.info('Starting Model Intelligence MCP Server...');
 
   try {
-    // Create and configure the server
     const server = await createServer();
-
-    // Set up stdio transport for MCP communication
     const transport = new StdioServerTransport();
-
-    // Connect server to transport
     await server.connect(transport);
 
     logger.info('Model Intelligence MCP Server running on stdio');
 
-    // Handle graceful shutdown
+    let shuttingDown = false;
     const shutdown = async (signal: string) => {
+      if (shuttingDown) return;
+      shuttingDown = true;
       logger.info(`Received ${signal}, shutting down...`);
 
       try {
@@ -31,29 +29,31 @@ async function main(): Promise<void> {
         logger.info('Server closed successfully');
         process.exit(0);
       } catch (error) {
-        logger.error('Error during shutdown', { error: (error as Error).message });
+        logger.error('Error during shutdown', { error: getErrorMessage(error) });
         process.exit(1);
       }
     };
 
-    process.on('SIGINT', () => shutdown('SIGINT'));
-    process.on('SIGTERM', () => shutdown('SIGTERM'));
+    process.on('SIGINT', () => {
+      void shutdown('SIGINT');
+    });
+    process.on('SIGTERM', () => {
+      void shutdown('SIGTERM');
+    });
 
-    // Handle uncaught errors
     process.on('uncaughtException', (error) => {
-      logger.error('Uncaught exception', { error: error.message, stack: error.stack });
+      logger.error('Uncaught exception', { error: getErrorMessage(error) });
       process.exit(1);
     });
 
     process.on('unhandledRejection', (reason) => {
-      logger.error('Unhandled rejection', { reason: String(reason) });
+      logger.error('Unhandled rejection', { reason: getErrorMessage(reason) });
       process.exit(1);
     });
   } catch (error) {
-    logger.error('Failed to start server', { error: (error as Error).message });
+    logger.error('Failed to start server', { error: getErrorMessage(error) });
     process.exit(1);
   }
 }
 
-// Run the server
-main();
+void main();

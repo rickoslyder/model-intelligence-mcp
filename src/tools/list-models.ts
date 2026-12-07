@@ -1,7 +1,14 @@
-import type { ListModelsArgs, ListModelsResult, CapabilityKey } from '../types/tool-schemas.js';
+import type { ListModelsArgs, ListModelsResult } from '../types/tool-schemas.js';
 import type { UnifiedModel } from '../types/unified-model.js';
 import type { ModelService } from '../services/model-service.js';
 import type { CacheManager } from '../cache/cache-manager.js';
+import {
+  compareStringsDeterministic,
+  finiteOrDefault,
+  nonNegativeFinite,
+} from '../core/ranking-policy.js';
+import { validateListModelsArgs } from '../core/validators.js';
+import { unwrapValidation } from '../utils/errors.js';
 
 export interface ListModelsContext {
   modelService: ModelService;
@@ -9,12 +16,13 @@ export interface ListModelsContext {
 }
 
 /**
- * List available models with optional filtering and sorting
+ * List available models with optional filtering and deterministic sorting.
  */
 export async function listModels(
   args: ListModelsArgs,
   context: ListModelsContext
 ): Promise<ListModelsResult> {
+  const validated = unwrapValidation(validateListModelsArgs(args));
   const { modelService, cache } = context;
   const {
     provider,
@@ -23,53 +31,40 @@ export async function listModels(
     max_price,
     sort_by = 'intelligence_index',
     limit = 50,
-  } = args;
+  } = validated;
 
-  // Build filters
   const filters: Record<string, unknown> = {};
-
   let models = await modelService.getAllModels();
 
-  // Apply provider filter
   if (provider) {
     const lowerProvider = provider.toLowerCase();
     models = models.filter((m) => m.provider.toLowerCase().includes(lowerProvider));
     filters.provider = provider;
   }
 
-  // Apply capability filter
   if (capability) {
-    const capKey = capability as CapabilityKey;
-    models = models.filter((m) => m.capabilities[capKey] === true);
+    models = models.filter((m) => m.capabilities[capability] === true);
     filters.capability = capability;
   }
 
-  // Apply context filter
   if (min_context !== undefined) {
     models = models.filter((m) => m.context_window >= min_context);
     filters.min_context = min_context;
   }
 
-  // Apply price filter
   if (max_price !== undefined) {
     models = models.filter((m) => m.pricing.output <= max_price);
     filters.max_price = max_price;
   }
 
-  // Sort models
   models = sortModels(models, sort_by);
-
-  // Get total before limiting
   const totalCount = models.length;
 
-  // Apply limit
   const effectiveLimit = Math.min(Math.max(1, limit), 200);
   models = models.slice(0, effectiveLimit);
 
-  // Get cache freshness
   const stats = cache.getStats();
 
-  // Format response
   return {
     models: models.map((m) => ({
       model_id: m.id,
@@ -89,43 +84,58 @@ export async function listModels(
   };
 }
 
-/**
- * Sort models by specified field
- */
-function sortModels(
-  models: UnifiedModel[],
-  sortBy: ListModelsArgs['sort_by']
-): UnifiedModel[] {
-  return [...models].sort((a, b) => {
-    switch (sortBy) {
-      case 'name':
-        return a.display_name.localeCompare(b.display_name);
-
-      case 'price':
-        return a.pricing.output - b.pricing.output;
-
-      case 'context_window':
-        return b.context_window - a.context_window;
-
-      case 'release_date':
-        // Sort by release date descending (newest first)
-        const dateA = a.release_date ? new Date(a.release_date).getTime() : 0;
-        const dateB = b.release_date ? new Date(b.release_date).getTime() : 0;
-        return dateB - dateA;
-
-      case 'intelligence_index':
-      default:
-        // Sort by intelligence index descending
-        const indexA = a.benchmarks?.intelligence_index ?? 0;
-        const indexB = b.benchmarks?.intelligence_index ?? 0;
-        return indexB - indexA;
-    }
-  });
+function parseReleaseTimestamp(rawDate: string | undefined): number {
+  if (!rawDate) return 0;
+  const ms = Date.parse(rawDate);
+  return Number.isFinite(ms) ? ms : 0;
 }
 
 /**
- * Convert capabilities object to list of enabled capabilities
+ * Sort models deterministically with canonical model.id tie-breaking.
  */
+function sortModels(
+  models: readonly UnifiedModel[],
+  sortBy: ListModelsArgs['sort_by']
+): UnifiedModel[] {
+  return [...models].sort((a, b) => {
+    let diff = 0;
+    switch (sortBy) {
+      case 'name':
+        diff = compareStringsDeterministic(
+          a.display_name.toLowerCase(),
+          b.display_name.toLowerCase()
+        );
+        break;
+
+      case 'price':
+        diff =
+          nonNegativeFinite(a.pricing.output, Number.MAX_SAFE_INTEGER) -
+          nonNegativeFinite(b.pricing.output, Number.MAX_SAFE_INTEGER);
+        break;
+
+      case 'context_window':
+        diff = nonNegativeFinite(b.context_window, 0) - nonNegativeFinite(a.context_window, 0);
+        break;
+
+      case 'release_date':
+        diff = parseReleaseTimestamp(b.release_date) - parseReleaseTimestamp(a.release_date);
+        break;
+
+      case 'intelligence_index':
+      default:
+        diff =
+          finiteOrDefault(b.benchmarks?.intelligence_index, 0) -
+          finiteOrDefault(a.benchmarks?.intelligence_index, 0);
+        break;
+    }
+
+    if (diff !== 0) {
+      return diff;
+    }
+    return compareStringsDeterministic(a.id, b.id);
+  });
+}
+
 function getCapabilityList(model: UnifiedModel): string[] {
   const caps: string[] = [];
 

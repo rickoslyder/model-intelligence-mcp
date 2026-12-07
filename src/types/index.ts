@@ -46,5 +46,7 @@ export type {
   CompareModelsArgs,
   ComparisonRow,
   ComparisonResult,
-  ToolContext,
 } from './tool-schemas.js';
+
+// Tool execution context (re-exported for backwards compatibility)
+export type { ToolContext } from '../tools/index.js';

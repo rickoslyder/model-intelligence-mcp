@@ -1,133 +1,145 @@
 import type { UnifiedModel, RankedModel } from '../types/unified-model.js';
-import type { ParsedQuery, SortField } from '../types/tool-schemas.js';
+import type { ParsedQuery } from '../types/tool-schemas.js';
+import {
+  RANKING_CONSTANTS,
+  RANKING_SORT_POLICY_TABLE,
+  compareStringsDeterministic,
+  nonNegativeFinite,
+  normalizeContextScore,
+  normalizeIndexScore,
+  normalizePriceInverseScore,
+  normalizeSpeedScore,
+} from '../core/ranking-policy.js';
 
 /**
- * Model scoring and ranking engine
- * Computes relevance scores based on parsed query intent
+ * Deterministic model scoring and ranking engine.
+ * Driven solely by canonical Layer-0 ranking weights & finite normalizers with total-order tie-breaking.
  */
 export class RankingEngine {
-  // Weight factors for different scoring dimensions
-  private readonly weights = {
-    intelligence: 0.3,
-    coding: 0.25,
-    math: 0.15,
-    price: 0.15,
-    speed: 0.1,
-    context: 0.05,
-  };
-
   /**
-   * Rank models based on parsed query
+   * Rank models deterministically based on parsed query.
    */
-  rank(models: UnifiedModel[], query: ParsedQuery): RankedModel[] {
-    // Score each model
+  rank(models: readonly UnifiedModel[], query: ParsedQuery): RankedModel[] {
+    const policy = RANKING_SORT_POLICY_TABLE[query.sortBy];
     const scored = models.map((model) => ({
       model,
       score: this.computeScore(model, query),
     }));
 
-    // Sort by score (descending) or primary sort field
     scored.sort((a, b) => {
-      if (query.sortBy === 'price') {
-        const priceA = a.model.pricing.output;
-        const priceB = b.model.pricing.output;
-        return query.sortOrder === 'asc' ? priceA - priceB : priceB - priceA;
+      if (policy.usesDirectPriceOrder) {
+        const priceA = nonNegativeFinite(a.model.pricing.output, Number.MAX_SAFE_INTEGER);
+        const priceB = nonNegativeFinite(b.model.pricing.output, Number.MAX_SAFE_INTEGER);
+        const priceDiff = query.sortOrder === 'asc' ? priceA - priceB : priceB - priceA;
+        if (priceDiff !== 0) {
+          return priceDiff;
+        }
+        const scoreTie = b.score - a.score;
+        if (scoreTie !== 0) {
+          return scoreTie;
+        }
+        return compareStringsDeterministic(a.model.id, b.model.id);
       }
-      return b.score - a.score;
+
+      const scoreDiff = query.sortOrder === 'asc' ? a.score - b.score : b.score - a.score;
+      if (scoreDiff !== 0) {
+        return scoreDiff;
+      }
+
+      return compareStringsDeterministic(a.model.id, b.model.id);
     });
 
-    // Convert to RankedModel
     return scored.map((item, index) => ({
       ...item.model,
       rank: index + 1,
       score: item.score,
-      reasoning: this.explainRanking(item.model, query, item.score),
+      reasoning: this.explainRanking(item.model, query),
     }));
   }
 
   /**
-   * Compute relevance score for a model
+   * Compute finite relevance score for a model using canonical basis-point weights.
    */
   computeScore(model: UnifiedModel, query: ParsedQuery): number {
-    let score = 0;
+    const policy = RANKING_SORT_POLICY_TABLE[query.sortBy];
+    const denom = RANKING_CONSTANTS.bpsDenominator;
+    const baseWeight = policy.baseIntelligenceBps / denom;
+    const primaryWeight = policy.primaryDimensionBps / denom;
 
-    // Base score from intelligence index
-    const intelligenceScore = this.normalizeIndex(model.benchmarks?.intelligence_index);
-    score += intelligenceScore * this.weights.intelligence;
+    const intelligenceScore = normalizeIndexScore(model.benchmarks?.intelligence_index);
+    let score = intelligenceScore * baseWeight;
 
-    // Adjust for query intent/sort preference
+    let primaryMetric: number;
     switch (query.sortBy) {
       case 'coding':
-        score += this.normalizeIndex(model.benchmarks?.coding_index) * 0.5;
+        primaryMetric = normalizeIndexScore(model.benchmarks?.coding_index);
         break;
       case 'math':
-        score += this.normalizeIndex(model.benchmarks?.math_index) * 0.5;
+        primaryMetric = normalizeIndexScore(model.benchmarks?.math_index);
         break;
       case 'speed':
-        score += this.normalizeSpeed(model.speed?.tokens_per_second) * 0.5;
+        primaryMetric = normalizeSpeedScore(model.speed?.tokens_per_second);
         break;
       case 'context':
-        score += this.normalizeContext(model.context_window) * 0.5;
+        primaryMetric = normalizeContextScore(model.context_window);
         break;
       case 'price':
-        // For price sorting, lower is better
-        score += this.normalizePriceInverse(model.pricing.output) * 0.5;
+        primaryMetric = normalizePriceInverseScore(model.pricing.output);
         break;
+      case 'intelligence':
       default:
-        // Intelligence is already weighted above
+        primaryMetric = intelligenceScore;
         break;
     }
 
-    // Bonus for matching capabilities
-    if (query.filters.requiredCapabilities?.length) {
+    score += primaryMetric * primaryWeight;
+
+    if (query.filters.requiredCapabilities && query.filters.requiredCapabilities.length > 0) {
       let capabilityMatches = 0;
       for (const cap of query.filters.requiredCapabilities) {
-        if (model.capabilities[cap]) {
+        if (model.capabilities[cap] === true) {
           capabilityMatches++;
         }
       }
       const capabilityRatio = capabilityMatches / query.filters.requiredCapabilities.length;
-      score += capabilityRatio * 10;
+      score += capabilityRatio * RANKING_CONSTANTS.capabilityBonusMax;
     }
 
-    // Bonus for merged data (more complete information)
     if (model.sources.artificial_analysis && model.sources.openrouter) {
-      score += 2;
+      score += RANKING_CONSTANTS.mergedSourceBonus;
     }
 
-    // Slight penalty for deprecated models
     if (model.is_deprecated) {
-      score -= 20;
+      score -= RANKING_CONSTANTS.deprecatedPenalty;
     }
 
-    return Math.round(score * 100) / 100;
+    const rounded = Math.round(score * 100) / 100;
+    return Number.isFinite(rounded) ? rounded : 0;
   }
 
   /**
-   * Generate human-readable explanation for ranking
+   * Generate human-readable explanation for ranking.
    */
-  explainRanking(model: UnifiedModel, query: ParsedQuery, score: number): string {
+  explainRanking(model: UnifiedModel, query: ParsedQuery): string {
     const reasons: string[] = [];
 
-    // Intelligence/capability reason
-    if (model.benchmarks?.intelligence_index) {
+    if (model.benchmarks?.intelligence_index !== undefined) {
       reasons.push(`Intelligence Index: ${model.benchmarks.intelligence_index}`);
     }
 
-    // Sort-specific reason
     switch (query.sortBy) {
       case 'coding':
-        if (model.benchmarks?.coding_index) {
+        if (model.benchmarks?.coding_index !== undefined) {
           reasons.push(`Coding Index: ${model.benchmarks.coding_index}`);
         }
         break;
       case 'math':
-        if (model.benchmarks?.math_index) {
+        if (model.benchmarks?.math_index !== undefined) {
           reasons.push(`Math Index: ${model.benchmarks.math_index}`);
         }
         break;
       case 'speed':
-        if (model.speed?.tokens_per_second) {
+        if (model.speed?.tokens_per_second !== undefined) {
           reasons.push(`Speed: ${model.speed.tokens_per_second} tokens/sec`);
         }
         break;
@@ -135,19 +147,19 @@ export class RankingEngine {
         reasons.push(`Context: ${formatContextWindow(model.context_window)}`);
         break;
       case 'price':
-        reasons.push(`Price: $${model.pricing.output}/1M tokens`);
+        reasons.push(`Price: $${nonNegativeFinite(model.pricing.output, 0)}/1M tokens`);
+        break;
+      default:
         break;
     }
 
-    // Price info (always useful)
     if (query.sortBy !== 'price') {
-      reasons.push(`Output price: $${model.pricing.output}/1M tokens`);
+      reasons.push(`Output price: $${nonNegativeFinite(model.pricing.output, 0)}/1M tokens`);
     }
 
-    // Capability matches
     if (query.filters.requiredCapabilities?.length) {
       const matched = query.filters.requiredCapabilities.filter(
-        (cap) => model.capabilities[cap]
+        (cap) => model.capabilities[cap] === true
       );
       if (matched.length > 0) {
         reasons.push(`Has: ${matched.join(', ')}`);
@@ -156,58 +168,17 @@ export class RankingEngine {
 
     return reasons.join('. ');
   }
-
-  /**
-   * Normalize index value (0-100) to score contribution
-   */
-  private normalizeIndex(value: number | undefined): number {
-    if (value === undefined) return 50; // Default for missing data
-    return Math.min(100, Math.max(0, value));
-  }
-
-  /**
-   * Normalize speed (tokens/sec) to score contribution
-   */
-  private normalizeSpeed(tokensPerSec: number | undefined): number {
-    if (tokensPerSec === undefined) return 50;
-    // Assume 500 tokens/sec is excellent
-    return Math.min(100, (tokensPerSec / 500) * 100);
-  }
-
-  /**
-   * Normalize context window to score contribution
-   */
-  private normalizeContext(contextWindow: number): number {
-    // Logarithmic scale: 4K = 0, 200K = 100
-    const minContext = 4000;
-    const maxContext = 200000;
-    const clamped = Math.max(minContext, Math.min(maxContext, contextWindow));
-    const logMin = Math.log(minContext);
-    const logMax = Math.log(maxContext);
-    const logValue = Math.log(clamped);
-    return ((logValue - logMin) / (logMax - logMin)) * 100;
-  }
-
-  /**
-   * Normalize price inversely (lower is better)
-   */
-  private normalizePriceInverse(pricePerMillion: number): number {
-    // $0 = 100, $100+ = 0
-    if (pricePerMillion <= 0) return 100;
-    if (pricePerMillion >= 100) return 0;
-    return Math.max(0, 100 - pricePerMillion);
-  }
 }
 
 function formatContextWindow(tokens: number): string {
-  if (tokens >= 1000000) {
-    return `${(tokens / 1000000).toFixed(1)}M`;
+  const safe = nonNegativeFinite(tokens, 0);
+  if (safe >= 1000000) {
+    return `${(safe / 1000000).toFixed(1)}M`;
   }
-  if (tokens >= 1000) {
-    return `${(tokens / 1000).toFixed(0)}K`;
+  if (safe >= 1000) {
+    return `${(safe / 1000).toFixed(0)}K`;
   }
-  return tokens.toString();
+  return safe.toString();
 }
 
-// Singleton instance
 export const rankingEngine = new RankingEngine();

@@ -34,6 +34,9 @@ cp .env.example .env
 
 **Optional:**
 - `OPENROUTER_API_KEY` - For authenticated OpenRouter endpoints
+- `AA_BASE_URL` / `OR_BASE_URL` - Custom API base URLs (must be HTTPS without query/fragment; restricted to `artificialanalysis.ai` / `openrouter.ai` unless opted in via `ALLOWED_API_HOSTS` or `ALLOW_CUSTOM_API_HOSTS=true`)
+- `ALLOWED_API_HOSTS` - Comma-separated allowlist of additional HTTPS API hostnames
+- `ALLOW_CUSTOM_API_HOSTS` - Set to `true` to allow non-default public HTTPS API hosts (private/local/IPv6 hosts remain blocked)
 - `CACHE_TTL_MS` - Cache TTL in ms (default: 14400000 = 4 hours)
 - `CACHE_PERSIST_PATH` - Path to JSON file for cache persistence
 - `HTTP_TIMEOUT_MS` - Request timeout (default: 10000)
@@ -96,6 +99,11 @@ npm run typecheck
 
 # Linting
 npm run lint
+
+# Formal verification & architecture ratchets (table exporter requires Node >= 22.18; compiled dist/index.js supports Node >= 18)
+node scripts/export_state_tables.mjs --check
+node scripts/check_architecture_ratchets.mjs
+python3 scripts/run_tla.py
 ```
 
 ## Architecture

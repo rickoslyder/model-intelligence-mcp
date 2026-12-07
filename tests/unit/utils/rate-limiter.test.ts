@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { RateLimiter } from '../../../src/utils/rate-limiter.js';
 import { RateLimitError } from '../../../src/utils/errors.js';
 
@@ -6,10 +6,16 @@ describe('RateLimiter', () => {
   let limiter: RateLimiter;
 
   beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
     limiter = new RateLimiter({
       maxRequests: 5,
       windowMs: 1000, // 1 second for fast tests
     });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   describe('acquire', () => {
@@ -83,7 +89,7 @@ describe('RateLimiter', () => {
   });
 
   describe('sliding window', () => {
-    it('allows requests after window expires', async () => {
+    it('allows requests after window expires', () => {
       // Use up all requests
       for (let i = 0; i < 5; i++) {
         limiter.acquire();
@@ -91,8 +97,8 @@ describe('RateLimiter', () => {
 
       expect(limiter.canAcquire()).toBe(false);
 
-      // Wait for window to expire
-      await new Promise((resolve) => setTimeout(resolve, 1100));
+      // Advance fake clock past window expiry
+      vi.advanceTimersByTime(1100);
 
       expect(limiter.canAcquire()).toBe(true);
       expect(() => limiter.acquire()).not.toThrow();

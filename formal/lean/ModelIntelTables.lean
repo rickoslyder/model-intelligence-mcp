@@ -1,0 +1,2 @@
+import ModelIntelTables.Generated
+import ModelIntelTables.Theorems
