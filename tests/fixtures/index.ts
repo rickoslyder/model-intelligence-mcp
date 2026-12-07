@@ -10,8 +10,8 @@ export const mockORModels: ORModelResponse[] = orModelsJson as ORModelResponse[]
 /**
  * Get a specific mock AA model by ID
  */
-export function getMockAAModel(id: string): AAModelResponse | undefined {
-  return mockAAModels.find((m) => m.id === id);
+export function getMockAAModel(idOrSlug: string): AAModelResponse | undefined {
+  return mockAAModels.find((m) => m.slug === idOrSlug || m.id === idOrSlug);
 }
 
 /**

@@ -5,6 +5,8 @@ export {
   ValidationError,
   ConfigurationError,
   formatError,
+  unwrapValidation,
+  getErrorMessage,
   type ErrorResponse,
 } from './errors.js';
 

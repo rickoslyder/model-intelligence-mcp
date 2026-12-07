@@ -1,5 +1,7 @@
+import { redactSecrets, redactStructuredData } from '../core/redact.js';
+
 /**
- * Structured logger for MCP server
+ * Structured, secret-redacting logger for MCP server.
  *
  * IMPORTANT: All output goes to stderr because stdout is reserved
  * for MCP protocol messages when using stdio transport.
@@ -14,12 +16,19 @@ interface LogEntry {
   data?: Record<string, unknown>;
 }
 
-const LOG_LEVELS: Record<LogLevel, number> = {
+const LOG_LEVELS: Readonly<Record<LogLevel, number>> = {
   debug: 0,
   info: 1,
   warn: 2,
   error: 3,
 };
+
+function parseLogLevel(raw: string | undefined): LogLevel {
+  if (raw === 'debug' || raw === 'info' || raw === 'warn' || raw === 'error') {
+    return raw;
+  }
+  return 'info';
+}
 
 class Logger {
   private minLevel: LogLevel;
@@ -40,11 +49,11 @@ class Logger {
     const parts = [
       `[${entry.timestamp}]`,
       `[${entry.level.toUpperCase()}]`,
-      entry.message,
+      redactSecrets(entry.message),
     ];
 
     if (entry.data && Object.keys(entry.data).length > 0) {
-      parts.push(JSON.stringify(entry.data));
+      parts.push(JSON.stringify(redactStructuredData(entry.data)));
     }
 
     return parts.join(' ');
@@ -82,6 +91,4 @@ class Logger {
 }
 
 // Singleton logger instance
-export const logger = new Logger(
-  (process.env.LOG_LEVEL as LogLevel) || 'info'
-);
+export const logger = new Logger(parseLogLevel(process.env.LOG_LEVEL));
